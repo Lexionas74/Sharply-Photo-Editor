@@ -1,13 +1,12 @@
 import { ChangeEvent, DragEvent, useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { Adjustments, initialAdjustments, isNeutral, processImage } from './imageAdjustments'
+import { Adjustments, isNeutral, processImage } from './imageAdjustments'
 import { AdjustmentSlider } from './AdjustmentSlider'
 import { Header } from './Header'
 import { LibraryView } from './LibraryView'
-import { Photo, photoKey, useLibrary } from './library'
+import { CameraProfileKey, Edits, Photo, photoKey, useLibrary } from './library'
 import { Check, ChevronRight, Download, ImagePlus, Minus, Plus, RotateCcw, RotateCw, Upload } from 'lucide-react'
 
-type CameraProfileKey = 'auto' | 'canon' | 'nikon' | 'sony' | 'fujifilm' | 'panasonic' | 'olympus' | 'pentax' | 'leica'
 type RawDecodeResponse = { png: string; camera_make: string; camera_model: string; profile: string }
 
 const RAW_EXTENSIONS = ['cr1', 'cr2', 'cr3', 'crw', 'nef', 'nrw', 'arw', 'srf', 'sr2', 'dng']
@@ -28,19 +27,16 @@ function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
 // (skipping the canvas round-trip entirely in the common case of only a
 // few sliders being touched). Recomputes are debounced to one per animation
 // frame, so a fast slider drag reprocesses at most once per frame using the
-// latest value rather than queuing up every intermediate one.
+// latest value rather than queuing up every intermediate one. Until a photo's
+// own result is ready its unedited image is returned, never the last photo's.
 function useProcessedImage(src: string | undefined, adjustments: Adjustments): string | undefined {
-  const [processedSrc, setProcessedSrc] = useState<string | undefined>(src)
+  const [processed, setProcessed] = useState<{ from: string; result: string }>()
   const imageCache = useRef(new Map<string, HTMLImageElement>())
   const frameRef = useRef<number | undefined>(undefined)
 
   useEffect(() => {
-    if (!src) {
-      setProcessedSrc(undefined)
-      return
-    }
-    if (isNeutral(adjustments)) {
-      setProcessedSrc(src)
+    if (!src || isNeutral(adjustments)) {
+      setProcessed(undefined)
       return
     }
 
@@ -68,7 +64,7 @@ function useProcessedImage(src: string | undefined, adjustments: Adjustments): s
         const imageData = context.getImageData(0, 0, canvas.width, canvas.height)
         processImage({ data: imageData.data, width: canvas.width, height: canvas.height }, adjustments)
         context.putImageData(imageData, 0, 0)
-        if (!cancelled) setProcessedSrc(canvas.toDataURL('image/png'))
+        if (!cancelled) setProcessed({ from: src, result: canvas.toDataURL('image/png') })
       })()
     })
 
@@ -77,7 +73,7 @@ function useProcessedImage(src: string | undefined, adjustments: Adjustments): s
     }
   }, [src, adjustments])
 
-  return processedSrc
+  return processed && processed.from === src ? processed.result : src
 }
 
 function App() {
@@ -85,22 +81,19 @@ function App() {
   const library = useLibrary(photos)
   const [view, setView] = useState<'library' | 'edit'>('library')
   const [isDragging, setIsDragging] = useState(false)
-  const [adjustments, setAdjustments] = useState<Adjustments>(initialAdjustments)
   const [zoom, setZoom] = useState(1)
   const [showBefore, setShowBefore] = useState(false)
-  const [rotation, setRotation] = useState(0)
-  const [crop, setCrop] = useState<'original' | 'square' | 'portrait' | 'wide'>('original')
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [importError, setImportError] = useState('')
   const [importStatus, setImportStatus] = useState('')
   const [importNote, setImportNote] = useState('')
-  const [cameraProfile, setCameraProfile] = useState<CameraProfileKey>('auto')
   const fileInputRef = useRef<HTMLInputElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const photoUrls = useRef<string[]>([])
   const importedKeys = useRef(new Set<string>())
   const batch = useRef(0)
   const { selected: selectedPhoto, visible } = library
+  const { adjustments, rotation, crop, profile: cameraProfile } = library.editsOf(selectedPhoto?.key ?? '')
   const canDevelop = selectedPhoto !== undefined
 
   useEffect(() => () => photoUrls.current.forEach((url) => URL.revokeObjectURL(url)), [])
@@ -138,6 +131,7 @@ function App() {
     for (const file of candidates) {
       const extension = file.name.split('.').pop()?.toLowerCase() ?? ''
       const isRaw = RAW_EXTENSIONS.includes(extension)
+      const key = photoKey(file)
       try {
         let src: string
         let rawBytes: Uint8Array | undefined
@@ -148,14 +142,13 @@ function App() {
           // sends it over the fast binary IPC path instead of JSON-encoding
           // every byte as a separate array element — that conversion was
           // the main cause of the import lag on larger RAW files.
-          const decoded = await invoke<RawDecodeResponse>('decode_raw', { bytes: rawBytes, profile: cameraProfile })
+          const decoded = await invoke<RawDecodeResponse>('decode_raw', { bytes: rawBytes, profile: library.editsOf(key).profile })
           rawDetails = decoded
           src = URL.createObjectURL(new Blob([base64ToBytes(decoded.png)], { type: 'image/png' }))
         } else {
           src = URL.createObjectURL(file)
         }
         photoUrls.current.push(src)
-        const key = photoKey(file)
         const importedPhoto: Photo = {
           key,
           batch: currentBatch,
@@ -187,8 +180,8 @@ function App() {
   }
 
   const changeCameraProfile = async (nextProfile: CameraProfileKey) => {
-    setCameraProfile(nextProfile)
     if (!selectedPhoto?.rawBytes) return
+    library.edit(selectedPhoto, () => ({ profile: nextProfile }))
     setImportError('')
     setImportStatus(`Applying ${nextProfile === 'auto' ? 'camera' : nextProfile} profile...`)
     try {
@@ -199,6 +192,7 @@ function App() {
       URL.revokeObjectURL(selectedPhoto.src)
       photoUrls.current = photoUrls.current.filter((url) => url !== selectedPhoto.src)
     } catch (error) {
+      library.edit(selectedPhoto, () => ({ profile: cameraProfile }))
       setImportError(`Could not apply camera profile: ${String(error)}`)
     } finally {
       setImportStatus('')
@@ -218,14 +212,8 @@ function App() {
 
   const processedSrc = useProcessedImage(selectedPhoto?.src, adjustments)
 
-  const resetAdjustments = () => {
-    setAdjustments(initialAdjustments)
-    setRotation(0)
-    setCrop('original')
-  }
-
-  const updateAdjustment = (name: keyof Adjustments, value: number) => {
-    setAdjustments((current) => ({ ...current, [name]: value }))
+  const editSelected = (change: (current: Edits) => Partial<Edits>) => {
+    if (selectedPhoto) library.edit(selectedPhoto, change)
   }
 
   const toggleFullscreen = async () => {
@@ -271,7 +259,7 @@ function App() {
   const isDeveloping = view === 'edit' && selectedPhoto !== undefined
 
   const sliders = (items: readonly (readonly [keyof Adjustments, string])[], min?: number) => items.map(([name, label]) => (
-    <AdjustmentSlider key={name} label={label} min={min} value={adjustments[name]} onChange={(value) => updateAdjustment(name, value)} />
+    <AdjustmentSlider key={name} label={label} min={min} value={adjustments[name]} onChange={(value) => editSelected((current) => ({ adjustments: { ...current.adjustments, [name]: value } }))} />
   ))
 
   const header = (
@@ -336,7 +324,7 @@ function App() {
         <aside className="panel">
           <div className="panel-head">
             <span className="field-label">Controls</span>
-            <button className="button outline small" onClick={resetAdjustments}><RotateCcw size={16} /> Reset</button>
+            <button className="button outline small" onClick={() => library.resetEdits(selectedPhoto)}><RotateCcw size={16} /> Reset</button>
             <button className="button primary small" onClick={exportPhoto}><Download size={16} /> Export</button>
           </div>
           <section>
@@ -380,12 +368,12 @@ function App() {
             <h2>Crop &amp; rotate</h2>
             <div className="ratio-buttons">
               {([['original', 'Original'], ['square', '1:1'], ['portrait', '4:5'], ['wide', '16:9']] as const).map(([value, label]) => (
-                <button className="button secondary small" aria-pressed={crop === value} key={value} onClick={() => setCrop(value)}>{label}</button>
+                <button className="button secondary small" aria-pressed={crop === value} key={value} onClick={() => editSelected(() => ({ crop: value }))}>{label}</button>
               ))}
-              <button className="button outline small" onClick={() => setRotation((current) => current + 90)}><RotateCw size={16} /> Rotate</button>
+              <button className="button outline small" onClick={() => editSelected((current) => ({ rotation: current.rotation + 90 }))}><RotateCw size={16} /> Rotate</button>
             </div>
           </section>
-          <p className="panel-note">Edits are a preview. Your original file isn't changed.</p>
+          <p className="panel-note">Edits are saved with this photo in Sharply. Your original file isn't changed.</p>
         </aside>
       </div>
     )
@@ -409,7 +397,7 @@ function App() {
             <h2>Drop photos here</h2>
             <p>RAW or JPG files straight from your camera. They're edited on this computer and never uploaded.</p>
             <button className="button outline" disabled={Boolean(importStatus)} onClick={openFilePicker}>Choose photos</button>
-            {library.hasSavedMarks && <p className="dropzone-note">Your saved ratings, keywords and collections come back when you import the same photos.</p>}
+            {library.hasSavedWork && <p className="dropzone-note">Your saved edits, ratings, keywords and collections come back when you import the same photos.</p>}
           </div>
         </main>
       </div>

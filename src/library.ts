@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { Adjustments, initialAdjustments, isNeutral } from './imageAdjustments'
 
 export type Photo = {
   key: string
@@ -15,24 +16,27 @@ export type Photo = {
 }
 
 export type Marks = { rating: number; favorite: boolean; flagged: boolean; keywords: string[] }
+export type CameraProfileKey = 'auto' | 'canon' | 'nikon' | 'sony' | 'fujifilm' | 'panasonic' | 'olympus' | 'pentax' | 'leica'
+export type Edits = { adjustments: Adjustments; rotation: number; crop: 'original' | 'square' | 'portrait' | 'wide'; profile: CameraProfileKey }
 export type Collection = { name: string; photoKeys: string[] }
 export type Source = 'all' | 'rated' | 'favorites' | 'recent' | `collection:${string}`
 export type Filter = 'all' | 'unrated' | 'flagged'
 export type SortOrder = 'imported' | 'name' | 'rating'
-type Catalog = { marks: Record<string, Marks>; collections: Collection[] }
+type Catalog = { marks: Record<string, Marks>; edits: Record<string, Edits>; collections: Collection[] }
 
 const STORAGE_KEY = 'sharply-catalog'
 const NO_MARKS: Marks = { rating: 0, favorite: false, flagged: false, keywords: [] }
+const NO_EDITS: Edits = { adjustments: initialAdjustments, rotation: 0, crop: 'original', profile: 'auto' }
 
 // The webview never sees a file's path, so a photo is recognised by its name,
-// size and modified time. That is what lets its marks come back when the same
-// file is imported again after a restart.
+// size and modified time. That is what lets its marks and edits come back when
+// the same file is imported again after a restart.
 export function photoKey(file: File): string {
   return `${file.name}|${file.size}|${file.lastModified}`
 }
 
 function loadCatalog(): Catalog {
-  const empty: Catalog = { marks: {}, collections: [] }
+  const empty: Catalog = { marks: {}, edits: {}, collections: [] }
   try {
     return { ...empty, ...JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') }
   } catch {
@@ -52,6 +56,11 @@ export function useLibrary(photos: Photo[]) {
   useEffect(() => localStorage.setItem(STORAGE_KEY, JSON.stringify(catalog)), [catalog])
 
   const marksOf = (photo: Photo) => catalog.marks[photo.key] ?? NO_MARKS
+  const editsOf = (key: string) => catalog.edits[key] ?? NO_EDITS
+  const isEdited = (photo: Photo) => {
+    const { adjustments, rotation, crop } = editsOf(photo.key)
+    return !isNeutral(adjustments) || rotation % 360 !== 0 || crop !== 'original'
+  }
   const latestBatch = photos.at(-1)?.batch
 
   const photosIn = (from: Source) => {
@@ -84,6 +93,18 @@ export function useLibrary(photos: Photo[]) {
 
   const mark = (photo: Photo, change: Partial<Marks>) => {
     setCatalog((current) => ({ ...current, marks: { ...current.marks, [photo.key]: { ...NO_MARKS, ...current.marks[photo.key], ...change } } }))
+  }
+
+  // Takes a function so that quick slider moves build on each other.
+  const edit = (photo: Photo, change: (current: Edits) => Partial<Edits>) => {
+    setCatalog((catalog) => {
+      const current = catalog.edits[photo.key] ?? NO_EDITS
+      return { ...catalog, edits: { ...catalog.edits, [photo.key]: { ...current, ...change(current) } } }
+    })
+  }
+
+  const resetEdits = (photo: Photo) => {
+    edit(photo, () => ({ adjustments: NO_EDITS.adjustments, rotation: NO_EDITS.rotation, crop: NO_EDITS.crop }))
   }
 
   const addKeywords = (photo: Photo, text: string) => {
@@ -128,9 +149,9 @@ export function useLibrary(photos: Photo[]) {
 
   return {
     collections: catalog.collections,
-    hasSavedMarks: catalog.collections.length > 0 || Object.keys(catalog.marks).length > 0,
+    hasSavedWork: [catalog.collections, catalog.marks, catalog.edits].some((saved) => Object.keys(saved).length > 0),
     source, filter, sort, filtered, visible, selected,
-    marksOf, photosIn, open, setFilter, setSort, select, mark, addKeywords, createCollection, deleteCollection, toggleInCollection, search,
+    marksOf, editsOf, isEdited, photosIn, open, setFilter, setSort, select, mark, edit, resetEdits, addKeywords, createCollection, deleteCollection, toggleInCollection, search,
   }
 }
 

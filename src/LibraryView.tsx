@@ -16,9 +16,10 @@ type LibraryViewProps = {
 
 const SOURCE_TITLES: Record<string, string> = { all: 'All photos', rated: 'Rated', favorites: 'Favorites', recent: 'Recent imports' }
 
-function MarkIcons({ marks }: { marks: Marks }) {
+function MarkIcons({ marks, edited }: { marks: Marks; edited: boolean }) {
   return (
     <span className="photo-marks">
+      {edited && <SlidersHorizontal size={14} aria-label="Edited" />}
       {marks.flagged && <Flag size={14} fill="currentColor" aria-label="Flagged" />}
       {marks.favorite && <Heart size={14} fill="currentColor" aria-label="Favorite" />}
       {marks.rating > 0 && <span aria-label={`Rated ${marks.rating}`}><Star size={14} fill="currentColor" /> {marks.rating}</span>}
@@ -128,7 +129,7 @@ export function LibraryView({ library, header, messages, isDragging, dropTarget,
             <button className="photo-card" aria-pressed={photo === selected} key={photo.key} onClick={() => library.select(photo.key)}>
               <span className="photo-image"><img src={photo.src} alt="" /><span className="badge">{photo.kind}</span></span>
               <span className="photo-source">{photo.location}</span>
-              <MarkIcons marks={library.marksOf(photo)} />
+              <MarkIcons marks={library.marksOf(photo)} edited={library.isEdited(photo)} />
               <span className="photo-title">{layout === 'list' ? photo.fileName : photo.title}</span>
             </button>
           ))}

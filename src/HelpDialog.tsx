@@ -17,7 +17,7 @@ export function HelpDialog({ onClose }: { onClose: () => void }) {
         <h2>Find them again</h2>
         <p>Use the list on the left for rated photos, favorites and collections. The search box looks at file names and keywords.</p>
         <h2>What gets saved</h2>
-        <p>Ratings, favorites, flags, keywords and collections are saved on this computer. The library itself starts empty each time you open Sharply. Import the same photos and their marks come back.</p>
+        <p>Edits, ratings, favorites, flags, keywords and collections are saved on this computer. The library itself starts empty each time you open Sharply. Import the same photos and everything you did to them comes back.</p>
         <h2>Shortcuts</h2>
         <dl>
           <div><dt>Search</dt><dd><kbd>Ctrl K</kbd></dd></div>
