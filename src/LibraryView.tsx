@@ -128,7 +128,7 @@ export function LibraryView({ library, header, messages, isDragging, dropTarget,
         <div className={`photo-${layout} ${isDragging ? 'dragging' : ''}`}>
           {visible.map((photo) => (
             <button className="photo-card" aria-pressed={photo === selected} key={photo.key} onClick={() => library.select(photo.key)}>
-              <span className="photo-image"><img src={photo.src} alt="" /><span className="badge">{photo.kind}</span></span>
+              <span className="photo-image"><img src={photo.thumbnail} alt="" /><span className="badge">{photo.kind}</span></span>
               <span className="photo-source">{photo.location}</span>
               <MarkIcons marks={library.marksOf(photo)} edited={library.isEdited(photo)} />
               <span className="photo-title">{layout === 'list' ? photo.fileName : photo.title}</span>
@@ -151,7 +151,7 @@ export function LibraryView({ library, header, messages, isDragging, dropTarget,
           </div>
           {selected && marks ? (
             <>
-              <img className="panel-image" src={selected.src} alt={selected.title} />
+              <img className="panel-image" src={selected.thumbnail} alt={selected.title} />
               <h1>{selected.title}</h1>
               <button className="button primary wide" onClick={onDevelop}><SlidersHorizontal size={16} /> Open in Develop <kbd>Ctrl D</kbd></button>
               <dl>

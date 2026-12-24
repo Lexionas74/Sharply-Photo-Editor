@@ -13,7 +13,8 @@ use rawler::{
   RawImage,
 };
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use tauri::ipc::{InvokeBody, Request, Response};
 
 mod updates;
@@ -30,6 +31,12 @@ enum Size {
 
 struct Developed {
   image: RgbImage,
+  details: Details,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Details {
   camera_make: String,
   camera_model: String,
   profile: String,
@@ -37,36 +44,20 @@ struct Developed {
   turn: u32,
 }
 
-// Tauri's IPC serializes command return values as JSON, and serde has no
-// native binary type — a `Vec<u8>` field serializes as a JSON array of
-// numbers, one array element per byte. For a multi-megabyte PNG preview that
-// is a very large, slow payload. Base64-encoding it into a single string is
-// dramatically smaller to transmit and parse; the frontend decodes it with
-// `atob`.
-const BASE64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn base64_encode(bytes: &[u8]) -> String {
-  let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-  for chunk in bytes.chunks(3) {
-    let b0 = chunk[0];
-    let b1 = *chunk.get(1).unwrap_or(&0);
-    let b2 = *chunk.get(2).unwrap_or(&0);
-    let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
-    out.push(BASE64_ALPHABET[((n >> 18) & 0x3F) as usize] as char);
-    out.push(BASE64_ALPHABET[((n >> 12) & 0x3F) as usize] as char);
-    out.push(if chunk.len() > 1 { BASE64_ALPHABET[((n >> 6) & 0x3F) as usize] as char } else { '=' });
-    out.push(if chunk.len() > 2 { BASE64_ALPHABET[(n & 0x3F) as usize] as char } else { '=' });
+impl Developed {
+  // The length of the details, the details as JSON, then the photo as a PNG.
+  // Tauri hands bytes to the window as they are only when they are the whole
+  // reply. Inside a larger value they would be written out as text, which is
+  // far too slow for this much data.
+  fn into_reply(self) -> Result<Vec<u8>, String> {
+    let details = serde_json::to_vec(&self.details).map_err(|error| error.to_string())?;
+    let mut reply = (details.len() as u32).to_le_bytes().to_vec();
+    reply.extend(details);
+    PngEncoder::new(&mut reply)
+      .write_image(self.image.as_raw(), self.image.width(), self.image.height(), image::ColorType::Rgb8.into())
+      .map_err(|error| format!("RAW preview encoding failed: {error}"))?;
+    Ok(reply)
   }
-  out
-}
-
-#[derive(Serialize)]
-struct RawDecodeResult {
-  png: String,
-  camera_make: String,
-  camera_model: String,
-  profile: String,
-  turn: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -220,18 +211,20 @@ fn develop_embedded_preview(source: &RawSource, requested_profile: Option<&str>,
   let camera_model = metadata.as_ref().map(|data| data.model.as_str()).unwrap_or("Embedded preview");
   Ok(Developed {
     image: embedded.into_rgb8(),
-    camera_make: camera_make.to_string(),
-    camera_model: camera_model.to_string(),
-    profile: format!("{} (embedded preview)", camera_profile(requested_profile, camera_make).name),
-    turn: 0,
+    details: Details {
+      camera_make: camera_make.to_string(),
+      camera_model: camera_model.to_string(),
+      profile: format!("{} (embedded preview)", camera_profile(requested_profile, camera_make).name),
+      turn: 0,
+    },
   })
 }
 
 fn develop(bytes: &[u8], requested_profile: Option<&str>, size: Size) -> Result<Developed, String> {
   let source = RawSource::new_from_slice(bytes);
   let mut developed = develop_as_recorded(&source, requested_profile, size)?;
-  developed.turn = turn_to_upright(&source);
-  developed.image = match developed.turn {
+  developed.details.turn = turn_to_upright(&source);
+  developed.image = match developed.details.turn {
     90 => rotate90(&developed.image),
     180 => rotate180(&developed.image),
     270 => rotate270(&developed.image),
@@ -264,7 +257,7 @@ fn develop_as_recorded(source: &RawSource, requested_profile: Option<&str>, size
   }
   let profile = camera_profile(requested_profile, &raw.clean_make);
   let image = develop_mosaic(&raw, profile, size)?;
-  Ok(Developed { image, camera_make: raw.clean_make, camera_model: raw.clean_model, profile: profile.name.to_string(), turn: 0 })
+  Ok(Developed { image, details: Details { camera_make: raw.clean_make, camera_model: raw.clean_model, profile: profile.name.to_string(), turn: 0 } })
 }
 
 // The part of the sensor readout that is the photo. Many sensors (Canon's, for
@@ -415,43 +408,36 @@ fn exposure_gain(linear_rgb: &[[f32; 3]]) -> f32 {
   (0.88 / percentile).clamp(0.25, 4.0)
 }
 
-fn encode_png(image: &RgbImage) -> Result<Vec<u8>, String> {
-  let mut png = Vec::new();
-  PngEncoder::new(&mut png)
-    .write_image(image.as_raw(), image.width(), image.height(), image::ColorType::Rgb8.into())
-    .map_err(|error| format!("RAW preview encoding failed: {error}"))?;
-  Ok(png)
-}
-
-#[tauri::command]
-fn decode_raw(bytes: Vec<u8>, profile: Option<String>) -> Result<RawDecodeResult, String> {
-  let developed = develop(&bytes, profile.as_deref(), Size::Preview)?;
-  let png = base64_encode(&encode_png(&developed.image)?);
-  Ok(RawDecodeResult { png, camera_make: developed.camera_make, camera_model: developed.camera_model, profile: developed.profile, turn: developed.turn })
-}
-
-// Develops a photo again at full size, for exporting. The file arrives as the
-// request body and the PNG goes back as plain bytes, because JSON would be far
-// too slow for this much data. `async` keeps the window responsive meanwhile.
-#[tauri::command(async)]
-fn decode_raw_full_size(request: Request<'_>) -> Result<Response, String> {
-  let bytes = match request.body() {
-    InvokeBody::Raw(bytes) => bytes.clone(),
+fn photo_bytes(body: &InvokeBody) -> Result<Cow<'_, [u8]>, String> {
+  match body {
+    InvokeBody::Raw(bytes) => Ok(Cow::Borrowed(bytes)),
     // Tauri falls back to JSON where the webview can't send binary requests.
-    InvokeBody::Json(value) => serde_json::from_value(value.clone()).map_err(|error| format!("The photo could not be read: {error}"))?,
-  };
-  let profile = request.headers().get("profile").and_then(|value| value.to_str().ok());
-  Ok(Response::new(encode_png(&develop(&bytes, profile, Size::Full)?.image)?))
+    InvokeBody::Json(value) => Vec::deserialize(value).map(Cow::Owned).map_err(|error| format!("The photo could not be read: {error}")),
+  }
+}
+
+// The file arrives as the request body, for the same reason as in `into_reply`.
+// `async` keeps this off the main thread, where the window would freeze until
+// the photo is done.
+#[tauri::command(async)]
+fn decode_raw(request: Request<'_>) -> Result<Response, String> {
+  let bytes = photo_bytes(request.body())?;
+  let header = |name| request.headers().get(name).and_then(|value| value.to_str().ok());
+  let size = if header("size") == Some("full") { Size::Full } else { Size::Preview };
+  Ok(Response::new(develop(&bytes, header("profile"), size)?.into_reply()?))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+  // Developing photos leaves one processor core to the window and other apps.
+  let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+  let _ = rayon::ThreadPoolBuilder::new().num_threads(cores.saturating_sub(1).max(1)).build_global();
+
   tauri::Builder::default()
     .plugin(tauri_plugin_updater::Builder::new().build())
     .manage(updates::Updates::default())
     .invoke_handler(tauri::generate_handler![
       decode_raw,
-      decode_raw_full_size,
       updates::check_for_update,
       updates::install_update,
       updates::cancel_update,
@@ -475,50 +461,39 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-  use super::{decode_raw, develop, Size, PREVIEW_EDGE};
-  use image::imageops::{resize, rotate180, rotate270, rotate90, FilterType};
+  use super::{develop, photo_bytes, Details, Developed, Size, PREVIEW_EDGE};
+  use image::{imageops::{resize, rotate180, rotate270, rotate90, FilterType}, Rgb, RgbImage};
+  use tauri::ipc::InvokeBody;
 
-  // Only needed to verify `base64_encode`'s output in tests; the app never
-  // needs to decode base64 on the Rust side (the frontend does that).
-  fn base64_decode(input: &str) -> Vec<u8> {
-    fn val(c: u8) -> Option<u32> {
-      match c {
-        b'A'..=b'Z' => Some((c - b'A') as u32),
-        b'a'..=b'z' => Some((c - b'a' + 26) as u32),
-        b'0'..=b'9' => Some((c - b'0' + 52) as u32),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-      }
-    }
-    let mut out = Vec::new();
-    let bytes: Vec<u8> = input.bytes().filter(|b| *b != b'=').collect();
-    for chunk in bytes.chunks(4) {
-      let vals: Vec<u32> = chunk.iter().filter_map(|b| val(*b)).collect();
-      let mut n = 0u32;
-      for v in &vals {
-        n = (n << 6) | v;
-      }
-      n <<= 6 * (4 - chunk.len());
-      let out_bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
-      out.extend_from_slice(&out_bytes[..chunk.len() - 1]);
-    }
-    out
+  // The other half of `into_reply`, the way src/photoFiles.ts reads it.
+  fn read_reply(reply: &[u8]) -> (serde_json::Value, RgbImage) {
+    let (length, rest) = reply.split_at(4);
+    let (details, png) = rest.split_at(u32::from_le_bytes(length.try_into().unwrap()) as usize);
+    (serde_json::from_slice(details).expect("the details should be JSON"), image::load_from_memory(png).expect("the rest should be a PNG").to_rgb8())
   }
 
   #[test]
-  fn base64_round_trips() {
-    let samples: &[&[u8]] = &[b"", b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar", b"\x89PNG\r\n\x1a\n"];
-    for sample in samples {
-      let encoded = super::base64_encode(sample);
-      assert_eq!(base64_decode(&encoded), *sample, "roundtrip mismatch for {sample:?}");
-    }
-    // RFC 4648 section 10 test vector, spelled out explicitly.
-    assert_eq!(super::base64_encode(b"foobar"), "Zm9vYmFy");
+  fn reply_holds_the_details_and_the_photo() {
+    let image = RgbImage::from_fn(3, 2, |x, y| Rgb([x as u8 * 100, y as u8 * 200, 255]));
+    let details = Details { camera_make: "Canon".into(), camera_model: "EOS R50 \u{2013} \"mine\"".into(), profile: "Canon Camera Color".into(), turn: 270 };
+    let (sent, received) = read_reply(&Developed { image: image.clone(), details }.into_reply().unwrap());
+    assert_eq!(received, image);
+    assert_eq!(sent, serde_json::json!({ "cameraMake": "Canon", "cameraModel": "EOS R50 \u{2013} \"mine\"", "profile": "Canon Camera Color", "turn": 270 }));
   }
 
   #[test]
-  fn supplied_camera_fixtures_decode_to_png() {
+  fn a_photo_can_arrive_as_bytes_or_as_a_list_of_numbers() {
+    assert_eq!(&*photo_bytes(&InvokeBody::Raw(vec![0, 127, 255])).unwrap(), [0, 127, 255]);
+    assert_eq!(&*photo_bytes(&InvokeBody::Json(serde_json::json!([0, 127, 255]))).unwrap(), [0, 127, 255]);
+    assert!(photo_bytes(&InvokeBody::Json(serde_json::json!({ "bytes": [0] }))).is_err());
+  }
+
+  fn render_preview(fixture: &[u8]) -> RgbImage {
+    develop(fixture, None, Size::Preview).expect("Camera fixture should decode").image
+  }
+
+  #[test]
+  fn supplied_camera_fixtures_are_not_black() {
     let fixtures: &[&[u8]] = &[
       include_bytes!("../../RAW IMAGES/canon/1.CR3"),
       include_bytes!("../../RAW IMAGES/canon/2.CR3"),
@@ -527,18 +502,8 @@ mod tests {
       include_bytes!("../../RAW IMAGES/sony/ANT00569.ARW"),
     ];
     for fixture in fixtures {
-      let result = decode_raw(fixture.to_vec(), None).expect("Camera fixture should decode");
-      let png = base64_decode(&result.png);
-      assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-      assert!(png.len() > 1024);
-      let rendered = image::load_from_memory(&png).expect("preview PNG should be readable").to_rgb8();
-      assert!(rendered.pixels().any(|pixel| pixel.0.iter().any(|value| *value > 8)), "preview should not be black");
+      assert!(render_preview(fixture).pixels().any(|pixel| pixel.0.iter().any(|value| *value > 8)), "preview should not be black");
     }
-  }
-
-  fn render_preview(fixture: &[u8]) -> image::RgbImage {
-    let result = decode_raw(fixture.to_vec(), None).expect("Camera fixture should decode");
-    image::load_from_memory(&base64_decode(&result.png)).expect("preview PNG should be readable").to_rgb8()
   }
 
   #[test]
@@ -569,6 +534,14 @@ mod tests {
       }
       assert_eq!((width, height), (2400, 1600), "{name}: unexpected framing");
     }
+  }
+
+  #[test]
+  fn a_chosen_profile_is_used_instead_of_the_cameras_own() {
+    let profile = |requested| develop(include_bytes!("../../RAW IMAGES/canon/1.CR3"), requested, Size::Preview).unwrap().details.profile;
+    assert_eq!(profile(None), "Canon Camera Color");
+    assert_eq!(profile(Some("auto")), "Canon Camera Color");
+    assert_eq!(profile(Some("leica")), "Leica Camera Color");
   }
 
   #[test]
@@ -618,15 +591,15 @@ mod tests {
     let level = |fixture| develop(fixture, None, Size::Preview).expect("preview should develop");
     let turned = |fixture, orientation| develop(&with_orientation(fixture, orientation), None, Size::Preview).expect("preview should develop");
 
-    assert_eq!(level(canon).turn, 0);
+    assert_eq!(level(canon).details.turn, 0);
     let clockwise = turned(canon, 6);
-    assert_eq!(clockwise.turn, 90);
+    assert_eq!(clockwise.details.turn, 90);
     assert!(clockwise.image == rotate90(&level(canon).image), "Canon should be turned clockwise");
     let anticlockwise = turned(nikon, 8);
-    assert_eq!(anticlockwise.turn, 270);
+    assert_eq!(anticlockwise.details.turn, 270);
     assert!(anticlockwise.image == rotate270(&level(nikon).image), "Nikon should be turned anticlockwise");
     let upside_down = turned(sony, 3);
-    assert_eq!(upside_down.turn, 180);
+    assert_eq!(upside_down.details.turn, 180);
     assert!(upside_down.image == rotate180(&level(sony).image), "Sony should be turned the right way up");
 
     let full = develop(&with_orientation(canon, 6), None, Size::Full).expect("full size should develop").image;
