@@ -1,0 +1,138 @@
+name: Release
+
+# Publishes a new version of Sharply when main has a version number that hasn't
+# been published yet. Any other change to main publishes nothing.
+# See docs/releasing.md.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  version:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      # Empty when there's nothing to publish.
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        name: Check the version and the signing key
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --manifest-path src-tauri/Cargo.toml | jq -r '.packages[0].version')
+          if [ "$(gh release view "v$version" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
+            echo "::notice::Sharply $version is already published, so there's nothing to do."
+            exit 0
+          fi
+          if [ "$HAS_KEY" != true ]; then
+            echo "::error::Sharply $version wasn't published, because the signing key is missing. Add it as described in docs/releasing.md, then run this workflow again."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    if: needs.version.outputs.version
+    strategy:
+      matrix:
+        include:
+          # The oldest Ubuntu we support. A package built on a newer one won't start there.
+          - os: ubuntu-22.04
+            bundle: deb
+          - os: windows-latest
+            bundle: nsis
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev
+      - run: npm ci
+      - run: npm test
+      - run: cargo test --lib
+        working-directory: src-tauri
+      - run: npm run tauri build -- --bundles ${{ matrix.bundle }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.bundle }}
+          path: src-tauri/target/release/bundle/${{ matrix.bundle }}/Sharply_*
+          if-no-files-found: error
+
+  # The only job that sees the signing key. It runs none of the app's code or dependencies.
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: installers
+          merge-multiple: true
+      - name: Sign the installers
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: |
+          key_id() { base64 -d | sed -n 2p | base64 -d | tail -c +3 | head -c 8 | base64; }
+          expected=$(jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json | key_id)
+          for installer in installers/*; do
+            npx --yes @tauri-apps/cli@2.13.0 signer sign --app-version "$VERSION" "$installer"
+            if [ "$(key_id < "$installer.sig")" != "$expected" ]; then
+              echo "::error::The signing key doesn't match the one built into Sharply, so installed copies would refuse this update."
+              exit 1
+            fi
+          done
+      # Goes public last, so nobody is offered a version that isn't complete.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$VERSION"
+          awk -v heading="## $VERSION" '{ sub(/\r$/, "") } /^## / { found = $0 == heading; next } found' CHANGELOG.md > notes.md
+          grep -q '^- ' notes.md || { echo "::error::CHANGELOG.md doesn't say what changed in $VERSION."; exit 1; }
+
+          deb=$(cd installers && ls ./*.deb) exe=$(cd installers && ls ./*.exe)
+          jq -n --arg version "$VERSION" --rawfile notes notes.md --arg date "$(date -u +%FT%TZ)" \
+            --arg files "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag" \
+            --arg deb "${deb#./}" --rawfile debSignature "installers/$deb.sig" \
+            --arg exe "${exe#./}" --rawfile exeSignature "installers/$exe.sig" '
+            def package(file; signature): { url: "\($files)/\(file)", signature: (signature | rtrimstr("\n")) };
+            {
+              version: $version,
+              notes: $notes,
+              pub_date: $date,
+              platforms: {
+                "linux-x86_64": package($deb; $debSignature),
+                "windows-x86_64": package($exe; $exeSignature)
+              }
+            }' > installers/latest.json
+
+          # An earlier run that failed halfway leaves a draft behind. Carry on with it.
+          draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [ "$draft" = false ]; then
+            echo "::error::Sharply $VERSION is already published."
+            exit 1
+          elif [ "$draft" = true ]; then
+            gh release edit "$tag" --target "$GITHUB_SHA" --title "Sharply $VERSION" --notes-file notes.md
+          else
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "Sharply $VERSION" --notes-file notes.md
+          fi
+          gh release upload "$tag" installers/* --clobber
+          gh release edit "$tag" --draft=false --latest

@@ -3,6 +3,8 @@ import { invoke } from '@tauri-apps/api/core'
 import { Adjustments, initialAdjustments, isNeutral, processImage } from './imageAdjustments'
 import { AdjustmentSlider } from './AdjustmentSlider'
 import { Header } from './Header'
+import { UpdateCard } from './UpdateCard'
+import { useUpdates } from './useUpdates'
 import { LibraryView } from './LibraryView'
 import { Photo, photoKey, useLibrary } from './library'
 import { Check, ChevronRight, Download, ImagePlus, Minus, Plus, RotateCcw, RotateCw, Upload } from 'lucide-react'
@@ -102,6 +104,7 @@ function App() {
   const batch = useRef(0)
   const { selected: selectedPhoto, visible } = library
   const canDevelop = selectedPhoto !== undefined
+  const updates = useUpdates()
 
   useEffect(() => () => photoUrls.current.forEach((url) => URL.revokeObjectURL(url)), [])
 
@@ -276,12 +279,13 @@ function App() {
 
   const header = (
     <>
-      <Header view={isDeveloping ? 'edit' : 'library'} canDevelop={canDevelop} isFullscreen={isFullscreen} searchRef={searchRef} onNavigate={setView} onSearch={library.search} onToggleFullscreen={() => void toggleFullscreen()}>
+      <Header view={isDeveloping ? 'edit' : 'library'} canDevelop={canDevelop} isFullscreen={isFullscreen} searchRef={searchRef} updates={updates} onNavigate={setView} onSearch={library.search} onToggleFullscreen={() => void toggleFullscreen()}>
         {isDeveloping
           ? <button className="button primary small" onClick={() => setView('library')}><Check size={16} /> Done</button>
           : <button className="button primary small" disabled={Boolean(importStatus)} onClick={openFilePicker}><ImagePlus size={16} /> {importStatus ? 'Importing...' : 'Import photos'}</button>}
       </Header>
       <input ref={fileInputRef} className="file-input" type="file" accept={['image/*', ...RAW_EXTENSIONS.map((extension) => `.${extension}`)].join(',')} multiple onChange={handleFileChange} />
+      <UpdateCard updates={updates} hasPhotos={photos.length > 0} />
     </>
   )
 
