@@ -5,39 +5,9 @@ import { AdjustmentSlider } from './AdjustmentSlider'
 import { Header } from './Header'
 import { UpdateCard } from './UpdateCard'
 import { useUpdates } from './useUpdates'
-import {
-  Check,
-  ChevronDown,
-  ChevronRight,
-  CircleHelp,
-  Download,
-  Folder,
-  Grid2X2,
-  Heart,
-  ImagePlus,
-  List,
-  Minus,
-  PanelRight,
-  Plus,
-  RotateCcw,
-  RotateCw,
-  SlidersHorizontal,
-  Star,
-  Tag,
-  Upload,
-} from 'lucide-react'
-
-type Photo = {
-  src: string
-  title: string
-  location: string
-  fileName: string
-  kind: 'RAW' | 'JPG'
-  rawBytes?: Uint8Array
-  cameraMake?: string
-  cameraModel?: string
-  profile?: string
-}
+import { LibraryView } from './LibraryView'
+import { Photo, photoKey, useLibrary } from './library'
+import { Check, ChevronRight, Download, ImagePlus, Minus, Plus, RotateCcw, RotateCw, Upload } from 'lucide-react'
 
 type CameraProfileKey = 'auto' | 'canon' | 'nikon' | 'sony' | 'fujifilm' | 'panasonic' | 'olympus' | 'pentax' | 'leica'
 type RawDecodeResponse = { png: string; camera_make: string; camera_model: string; profile: string }
@@ -114,7 +84,7 @@ function useProcessedImage(src: string | undefined, adjustments: Adjustments): s
 
 function App() {
   const [photos, setPhotos] = useState<Photo[]>([])
-  const [activePhoto, setActivePhoto] = useState(0)
+  const library = useLibrary(photos)
   const [view, setView] = useState<'library' | 'edit'>('library')
   const [isDragging, setIsDragging] = useState(false)
   const [adjustments, setAdjustments] = useState<Adjustments>(initialAdjustments)
@@ -125,11 +95,15 @@ function App() {
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [importError, setImportError] = useState('')
   const [importStatus, setImportStatus] = useState('')
+  const [importNote, setImportNote] = useState('')
   const [cameraProfile, setCameraProfile] = useState<CameraProfileKey>('auto')
   const fileInputRef = useRef<HTMLInputElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const photoUrls = useRef<string[]>([])
-  const selectedPhoto = photos[activePhoto]
+  const importedKeys = useRef(new Set<string>())
+  const batch = useRef(0)
+  const { selected: selectedPhoto, visible } = library
+  const canDevelop = selectedPhoto !== undefined
   const updates = useUpdates()
 
   useEffect(() => () => photoUrls.current.forEach((url) => URL.revokeObjectURL(url)), [])
@@ -141,22 +115,26 @@ function App() {
       if (key === 'k') {
         event.preventDefault()
         searchRef.current?.focus()
-      } else if (key === 'd' && photos.length) {
+      } else if (key === 'd' && canDevelop) {
         event.preventDefault()
         setView('edit')
       }
     }
     window.addEventListener('keydown', handleShortcut)
     return () => window.removeEventListener('keydown', handleShortcut)
-  }, [photos.length])
+  }, [canDevelop])
 
   const importFiles = async (files: File[]) => {
     setImportError('')
-    const candidates = files.filter((file) => {
+    const supported = files.filter((file) => {
       const extension = file.name.split('.').pop()?.toLowerCase() ?? ''
       const isRaw = RAW_EXTENSIONS.includes(extension)
       return isRaw || file.type.startsWith('image/')
     })
+    const candidates = supported.filter((file) => !importedKeys.current.has(photoKey(file)))
+    const skipped = supported.length - candidates.length
+    setImportNote(skipped ? `${skipped} ${skipped === 1 ? 'photo is' : 'photos are'} already in your library.` : '')
+    const currentBatch = (batch.current += 1)
     let importedCount = 0
     let completed = 0
     setImportStatus(candidates.length > 1 ? `Importing 0 of ${candidates.length} photos...` : '')
@@ -180,7 +158,10 @@ function App() {
           src = URL.createObjectURL(file)
         }
         photoUrls.current.push(src)
+        const key = photoKey(file)
         const importedPhoto: Photo = {
+          key,
+          batch: currentBatch,
           src,
           title: file.name.replace(/\.[^/.]+$/, ''),
           location: isRaw ? `${rawDetails?.camera_make ?? 'Camera'} RAW import` : 'Imported photo',
@@ -191,8 +172,9 @@ function App() {
           cameraModel: rawDetails?.camera_model,
           profile: rawDetails?.profile,
         }
+        importedKeys.current.add(key)
         setPhotos((current) => [...current, importedPhoto])
-        setActivePhoto((current) => current === 0 && importedCount === 0 ? 0 : current)
+        if (importedCount === 0) library.open('recent')
         importedCount += 1
       } catch (error) {
         setImportError((current) => current ? `${current} | ${file.name}: ${String(error)}` : `${file.name}: ${String(error)}`)
@@ -216,7 +198,7 @@ function App() {
       const decoded = await invoke<RawDecodeResponse>('decode_raw', { bytes: selectedPhoto.rawBytes, profile: nextProfile })
       const src = URL.createObjectURL(new Blob([base64ToBytes(decoded.png)], { type: 'image/png' }))
       photoUrls.current.push(src)
-      setPhotos((current) => current.map((photo, index) => index === activePhoto ? { ...photo, src, cameraMake: decoded.camera_make, cameraModel: decoded.camera_model, profile: decoded.profile } : photo))
+      setPhotos((current) => current.map((photo) => photo.key === selectedPhoto.key ? { ...photo, src, cameraMake: decoded.camera_make, cameraModel: decoded.camera_model, profile: decoded.profile } : photo))
       URL.revokeObjectURL(selectedPhoto.src)
       photoUrls.current = photoUrls.current.filter((url) => url !== selectedPhoto.src)
     } catch (error) {
@@ -288,13 +270,7 @@ function App() {
     }
   }
 
-  const searchPhotos = (value: string) => {
-    const query = value.toLowerCase()
-    if (query) setActivePhoto(Math.max(0, photos.findIndex((photo) => photo.fileName.toLowerCase().includes(query))))
-  }
-
   const openFilePicker = () => fileInputRef.current?.click()
-  const photoCount = `${photos.length} ${photos.length === 1 ? 'photo' : 'photos'}`
   const isDeveloping = view === 'edit' && selectedPhoto !== undefined
 
   const sliders = (items: readonly (readonly [keyof Adjustments, string])[], min?: number) => items.map(([name, label]) => (
@@ -303,7 +279,7 @@ function App() {
 
   const header = (
     <>
-      <Header view={isDeveloping ? 'edit' : 'library'} canDevelop={Boolean(selectedPhoto)} isFullscreen={isFullscreen} searchRef={searchRef} updates={updates} onNavigate={setView} onSearch={searchPhotos} onToggleFullscreen={() => void toggleFullscreen()}>
+      <Header view={isDeveloping ? 'edit' : 'library'} canDevelop={canDevelop} isFullscreen={isFullscreen} searchRef={searchRef} updates={updates} onNavigate={setView} onSearch={library.search} onToggleFullscreen={() => void toggleFullscreen()}>
         {isDeveloping
           ? <button className="button primary small" onClick={() => setView('library')}><Check size={16} /> Done</button>
           : <button className="button primary small" disabled={Boolean(importStatus)} onClick={openFilePicker}><ImagePlus size={16} /> {importStatus ? 'Importing...' : 'Import photos'}</button>}
@@ -316,6 +292,7 @@ function App() {
   const importMessages = (
     <>
       {importStatus && <div className="notice" role="status">{importStatus}</div>}
+      {importNote && <div className="notice" role="status">{importNote}</div>}
       {importError && <div className="notice error" role="alert">Could not import RAW file. {importError}</div>}
     </>
   )
@@ -330,7 +307,7 @@ function App() {
               <button onClick={() => setView('library')}>Library</button>
               <ChevronRight size={14} />
               <strong>{selectedPhoto.title}</strong>
-              <span className="count">{activePhoto + 1} / {photos.length}</span>
+              <span className="count">{visible.indexOf(selectedPhoto) + 1} / {visible.length}</span>
               <span className="badge">{showBefore ? 'Before' : 'Live preview'}</span>
             </div>
             <div className="stage-tools">
@@ -352,8 +329,8 @@ function App() {
           </div>
           <div className="filmstrip">
             <button className="film-import" disabled={Boolean(importStatus)} onClick={openFilePicker}><Plus size={16} />Import</button>
-            {photos.map((photo, index) => (
-              <button className="film-thumb" aria-pressed={activePhoto === index} key={`${photo.fileName}-film-${index}`} onClick={() => { setActivePhoto(index); setShowBefore(false) }}>
+            {visible.map((photo) => (
+              <button className="film-thumb" aria-pressed={photo === selectedPhoto} key={photo.key} onClick={() => { library.select(photo.key); setShowBefore(false) }}>
                 <img src={photo.src} alt={photo.title} />
               </button>
             ))}
@@ -424,7 +401,7 @@ function App() {
     onDrop: handleDrop,
   }
 
-  if (!selectedPhoto) {
+  if (!photos.length) {
     return (
       <div className="shell empty">
         {header}
@@ -436,95 +413,14 @@ function App() {
             <h2>Drop photos here</h2>
             <p>RAW or JPG files straight from your camera. They're edited on this computer and never uploaded.</p>
             <button className="button outline" disabled={Boolean(importStatus)} onClick={openFilePicker}>Choose photos</button>
+            {library.hasSavedMarks && <p className="dropzone-note">Your saved ratings, keywords and collections come back when you import the same photos.</p>}
           </div>
         </main>
       </div>
     )
   }
 
-  return (
-    <div className="shell library">
-      {header}
-      <aside className="sidebar">
-        <section>
-          <h2>Catalog</h2>
-          <button className="side-link" aria-current="true"><Folder size={16} /> All photos <span>{photos.length}</span></button>
-          <button className="side-link"><Star size={16} /> Rated <span>0</span></button>
-          <button className="side-link"><Heart size={16} /> Favorites <span>0</span></button>
-        </section>
-        <section>
-          <h2>Collections</h2>
-          <button className="side-link"><ImagePlus size={16} /> Recent imports <span>{photos.length}</span></button>
-          <button className="side-link"><Plus size={16} /> New collection</button>
-        </section>
-        <div className="sidebar-footer">
-          <button className="side-link"><CircleHelp size={16} /> Help center</button>
-          <div className="storage">
-            <span>Local storage</span><strong>{photoCount}</strong>
-            <div className="storage-track"><span style={{ width: `${Math.min(photos.length * 4, 100)}%` }} /></div>
-          </div>
-        </div>
-      </aside>
-
-      <main className="content" {...dropTarget}>
-        <div className="breadcrumb"><span>Library</span><ChevronRight size={14} /><strong>Recent imports</strong></div>
-        <div className="content-head">
-          <div>
-            <h1>Recent imports</h1>
-            <p>{photoCount}</p>
-          </div>
-          <div className="content-actions">
-            <button className="button outline" onClick={() => window.prompt('Add a keyword to this photo')}><Tag size={16} /> Add tags</button>
-            <button className="button primary" onClick={exportPhoto}><Download size={16} /> Export</button>
-          </div>
-        </div>
-        {importMessages}
-        <div className="toolbar">
-          <div className="toggle-group">
-            <button aria-pressed="true">All <span>{photos.length}</span></button>
-            <button aria-pressed="false">Unrated <span>{photos.length}</span></button>
-            <button aria-pressed="false">Flagged <span>0</span></button>
-          </div>
-          <span className="sort">Sort by import date <ChevronDown size={16} /></span>
-          <div className="toggle-group">
-            <button aria-pressed="true"><Grid2X2 size={16} /> Grid view</button>
-            <button aria-pressed="false"><List size={16} /> List view</button>
-          </div>
-        </div>
-        <div className={`photo-grid ${isDragging ? 'dragging' : ''}`}>
-          {photos.map((photo, index) => (
-            <button className="photo-card" aria-pressed={activePhoto === index} key={`${photo.fileName}-${index}`} onClick={() => setActivePhoto(index)}>
-              <span className="photo-image"><img src={photo.src} alt="" /><span className="badge">{photo.kind}</span></span>
-              <span className="photo-source">{photo.location}</span>
-              <span className="photo-title">{photo.title}</span>
-            </button>
-          ))}
-        </div>
-      </main>
-
-      <aside className="panel">
-        <div className="panel-head">
-          <span className="field-label">Selected photo</span>
-          <button className="button ghost small square"><PanelRight size={16} /></button>
-        </div>
-        <img className="panel-image" src={selectedPhoto.src} alt={selectedPhoto.title} />
-        <h1>{selectedPhoto.title}</h1>
-        <button className="button primary wide" onClick={() => setView('edit')}><SlidersHorizontal size={16} /> Open in Develop <kbd>Ctrl D</kbd></button>
-        <dl>
-          <div><dt>File</dt><dd>{selectedPhoto.fileName}</dd></div>
-          <div><dt>Source</dt><dd>Local import</dd></div>
-          <div><dt>Format</dt><dd>{selectedPhoto.kind}</dd></div>
-        </dl>
-        <section>
-          <div className="section-head"><h2>Keywords</h2><button className="button ghost small"><Plus size={16} /> Add</button></div>
-          <div className="keywords"><span className="badge">mountains</span><span className="badge">morning</span><span className="badge">mist</span></div>
-        </section>
-        <section>
-          <div className="section-head"><h2>Rating</h2><span className="stars">★★★★★</span></div>
-        </section>
-      </aside>
-    </div>
-  )
+  return <LibraryView library={library} header={header} messages={importMessages} isDragging={isDragging} dropTarget={dropTarget} onDevelop={() => setView('edit')} onExport={exportPhoto} />
 }
 
 export default App

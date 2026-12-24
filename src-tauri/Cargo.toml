@@ -1,6 +1,6 @@
 [package]
 name = "sharply"
-version = "0.1.6"
+version = "0.3.0"
 description = "A focused desktop photo editor"
 authors = ["Sharply"]
 license = ""
