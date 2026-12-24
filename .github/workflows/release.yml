@@ -48,8 +48,10 @@ jobs:
           # The oldest Ubuntu we support. A package built on a newer one won't start there.
           - os: ubuntu-22.04
             bundle: deb
+            installer: '*.deb'
           - os: windows-latest
             bundle: nsis
+            installer: '*.exe'
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -68,7 +70,8 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.bundle }}
-          path: src-tauri/target/release/bundle/${{ matrix.bundle }}/Sharply_*
+          # Only the finished installer. The .deb's build folder sits right next to it.
+          path: src-tauri/target/release/bundle/${{ matrix.bundle }}/${{ matrix.installer }}
           if-no-files-found: error
 
   # The only job that sees the signing key. It runs none of the app's code or dependencies.
