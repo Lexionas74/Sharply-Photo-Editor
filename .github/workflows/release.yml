@@ -1,0 +1,105 @@
+name: Release
+
+# Builds and signs the installers, then puts them in a draft release. Nobody is
+# offered the new version until that draft is published. See docs/releasing.md.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        name: Check the version and the signing key
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --manifest-path src-tauri/Cargo.toml | jq -r '.packages[0].version')
+          if [ "$HAS_KEY" != true ]; then
+            echo "::error::The signing key is missing. Add it as described in docs/releasing.md."
+            exit 1
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --silent 2>/dev/null; then
+            echo "::error::Sharply $version is already published. Raise the version in src-tauri/Cargo.toml first."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          # The oldest Ubuntu we support. A package built on a newer one won't start there.
+          - os: ubuntu-22.04
+            bundle: deb
+          - os: windows-latest
+            bundle: nsis
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev
+      - run: npm ci
+      - run: npm test
+      - run: cargo test --lib
+        working-directory: src-tauri
+      - run: npm run tauri build -- --bundles ${{ matrix.bundle }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.bundle }}
+          path: src-tauri/target/release/bundle/${{ matrix.bundle }}/Sharply_*
+          if-no-files-found: error
+
+  # The only job that sees the signing key. It runs none of the app's code or dependencies.
+  draft:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: installers
+          merge-multiple: true
+      - name: Sign the installers
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: |
+          key_id() { base64 -d | sed -n 2p | base64 -d | tail -c +3 | head -c 8 | base64; }
+          expected=$(jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json | key_id)
+          for installer in installers/*; do
+            npx --yes @tauri-apps/cli@2.13.0 signer sign --app-version "$VERSION" "$installer"
+            if [ "$(key_id < "$installer.sig")" != "$expected" ]; then
+              echo "::error::The signing key doesn't match the one built into Sharply, so installed copies would refuse this update."
+              exit 1
+            fi
+          done
+      - name: Create or refresh the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            gh release upload "v$VERSION" installers/* --clobber
+            gh release edit "v$VERSION" --target "$GITHUB_SHA"
+          else
+            gh release create "v$VERSION" installers/* --draft --target "$GITHUB_SHA" --title "Sharply $VERSION" \
+              --notes '<!-- What changed? One short line each, starting with "- ". The first four are shown inside the app. -->'
+          fi

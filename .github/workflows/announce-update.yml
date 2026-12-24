@@ -1,0 +1,40 @@
+name: Announce update
+
+# Once a release is published, writes the latest.json file that installed copies
+# of Sharply read. Editing the release notes later refreshes it.
+on:
+  release:
+    types: [published, edited]
+
+permissions:
+  contents: write
+
+concurrency: announce-update
+
+jobs:
+  announce:
+    if: ${{ !github.event.release.draft }}
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release download "$TAG" --pattern '*.sig'
+          gh release view "$TAG" --json tagName,body,publishedAt,assets > release.json
+          jq --rawfile deb ./*.deb.sig --rawfile exe ./*.exe.sig '
+            def package(extension; signature): {
+              signature: (signature | rtrimstr("\n")),
+              url: (first(.assets[] | select(.name | endswith(extension)) | .url) // error("no \(extension) in this release"))
+            };
+            {
+              version: (.tagName | ltrimstr("v")),
+              notes: .body,
+              pub_date: .publishedAt,
+              platforms: {
+                "linux-x86_64": package(".deb"; $deb),
+                "windows-x86_64": package(".exe"; $exe)
+              }
+            }' release.json > latest.json
+          gh release upload "$TAG" latest.json --clobber
