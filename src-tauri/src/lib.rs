@@ -2,6 +2,8 @@ use image::{codecs::png::PngEncoder, imageops::FilterType, ColorType, ImageEncod
 use rawler::{decoders::RawDecodeParams, rawimage::RawImageData, rawsource::RawSource};
 use serde::Serialize;
 
+mod updates;
+
 const PREVIEW_EDGE: usize = 2400;
 
 // Tauri's IPC serializes command return values as JSON, and serde has no
@@ -325,7 +327,16 @@ fn decode_raw(bytes: Vec<u8>, profile: Option<String>) -> Result<RawDecodeResult
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
-    .invoke_handler(tauri::generate_handler![decode_raw])
+    .plugin(tauri_plugin_updater::Builder::new().build())
+    .manage(updates::Updates::default())
+    .invoke_handler(tauri::generate_handler![
+      decode_raw,
+      updates::check_for_update,
+      updates::install_update,
+      updates::cancel_update,
+      updates::restart_to_update,
+      updates::open_download_page
+    ])
     .setup(|app| {
       if cfg!(debug_assertions) {
         app.handle().plugin(
@@ -336,8 +347,9 @@ pub fn run() {
       }
       Ok(())
     })
-    .run(tauri::generate_context!())
-    .expect("error while running tauri application");
+    .build(tauri::generate_context!())
+    .expect("error while running tauri application")
+    .run(updates::on_run_event);
 }
 
 #[cfg(test)]

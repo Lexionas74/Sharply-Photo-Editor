@@ -1,7 +1,6 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Sharply",
-  "version": "0.1.0",
   "identifier": "com.sharply.photoeditor",
   "build": {
     "frontendDist": "../dist",
@@ -38,6 +37,13 @@
     ],
     "android": {
       "debugApplicationIdSuffix": ".debug"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/Lexionas74/Sharply-Photo-Editor/releases/latest/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENFRUI4NURCMEFFMjlEN0IKUldSN25lSUsyNFhyemk3c3dQOHF5UXJlWHR4Qk1Na1JGbGNQWXdHOGJUSUFZNjBSVTRRZTBqOWoK",
+      "requireSignedVersion": true
     }
   }
 }

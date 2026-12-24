@@ -1,6 +1,6 @@
 [package]
 name = "sharply"
-version = "0.1.0"
+version = "0.1.6"
 description = "A focused desktop photo editor"
 authors = ["Sharply"]
 license = ""
@@ -25,3 +25,7 @@ tauri = { version = "2.11.3", features = [] }
 tauri-plugin-log = "2"
 rawler = "0.8"
 image = { version = "0.25", default-features = false, features = ["png"] }
+open = "5"
+# 2.12 is the last release that supports Tauri 2.11. Raise the two together.
+tauri-plugin-updater = "~2.12"
+tempfile = "3"
