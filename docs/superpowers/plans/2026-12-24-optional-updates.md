@@ -4,7 +4,7 @@
 
 **Goal:** Sharply offers new versions in a small card and installs one only when the user says so.
 
-**Architecture:** Rust commands wrap `tauri-plugin-updater`; the web page can only call those commands. A React hook holds the update state, a tested pure module decides when to check and what to offer. GitHub workflows build a signed draft and announce it once it's published.
+**Architecture:** Rust commands wrap `tauri-plugin-updater`; the web page can only call those commands. A React hook holds the update state, a tested pure module decides when to check and what to offer. A GitHub workflow builds, signs and publishes each new version merged into `main`.
 
 **Tech Stack:** Tauri 2.11, tauri-plugin-updater ~2.12, React 19, node's built-in test runner, GitHub Actions.
 
@@ -16,7 +16,7 @@
 - Automatic check: on open, at most once a day, can be turned off. "Not now" lasts 7 days.
 - No new npm packages (`node_modules` is committed). Tauri stays on 2.11.
 - `requireSignedVersion` is on.
-- The version lives only in `src-tauri/Cargo.toml` and becomes `0.1.6`.
+- The version lives only in `src-tauri/Cargo.toml` and becomes `0.3.0`.
 - The signing key never enters the repository, a log, or a commit message.
 
 ## Review Focus
@@ -70,12 +70,11 @@
 
 **Files:** Create `.github/workflows/release.yml`, `.github/workflows/announce-update.yml`, `docs/releasing.md`.
 
-- [ ] Release: build on `ubuntu-22.04` and `windows-latest`, sign in a separate job that alone sees `TAURI_SIGNING_PRIVATE_KEY`, create or refresh the draft. Refuse a version that's already published.
-- [ ] Announce: on `published` and `edited`, write `latest.json` from the release's notes and signatures.
+- [ ] Release: when `main` has an unpublished version, build on `ubuntu-22.04` and `windows-latest`, sign in a separate job that alone sees `TAURI_SIGNING_PRIVATE_KEY`, write `latest.json` from `CHANGELOG.md` and the signatures, and publish last. Do nothing for a version that's already published.
 - [ ] Run each workflow's shell steps locally against a stubbed `gh`. Commit.
 
 ### Task 5: Real update, end to end
 
 - [ ] In Ubuntu 22.04, build 0.1.6 and 0.1.7 with a throwaway key and a local server. Install 0.1.6, update from inside the app, reopen, see 0.1.7.
 - [ ] Repeat with a dismissed prompt, a tampered package, an old package announced as new, and the window closed mid-install.
-- [ ] Build the real 0.1.6 .deb and check it installs and opens.
+- [ ] Build the real 0.3.0 .deb and check it installs and opens.
