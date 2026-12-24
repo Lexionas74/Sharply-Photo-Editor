@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { before, test } from 'node:test'
 import { describeInBrowser } from '../tests/page.ts'
 import { initialAdjustments } from './imageAdjustments.ts'
 
 // Runs in the page, before the tests.
 async function setUp() {
+  const { OffscreenCanvas } = window
   const { startBackground } = await import(`/background`)
   const { processImage } = await import(`/imageAdjustments`)
 
@@ -39,11 +40,26 @@ async function setUp() {
     return sum / a.data.length
   }
 
-  Object.assign(window, { bench: { background: startBackground(), startBackground, processImage, drawing, read, difference } })
+  Object.assign(window, { bench: { background: startBackground(), startBackground, processImage, drawing, read, difference, OffscreenCanvas } })
 }
 
-describeInBrowser('work in the background', setUp, (run) => {
-  const look = { adjustments: initialAdjustments, rotation: 0, crop: 'original' }
+// Runs in the page. Leaves it with what Ubuntu's browser engine had before
+// version 2.46: a canvas in the window, but none in the background.
+function takeAwayOffscreenCanvas() {
+  const RealWorker = window.Worker
+  const script = (code: string) => URL.createObjectURL(new Blob([code], { type: 'text/javascript' }))
+  window.Worker = class extends RealWorker {
+    constructor(address: string | URL) {
+      super(script(`import '${script('delete self.OffscreenCanvas')}'; import '${address}'`), { type: 'module' })
+    }
+  }
+  delete (window as any).OffscreenCanvas
+}
+
+const look = { adjustments: initialAdjustments, rotation: 0, crop: 'original' }
+
+for (const isOldEngine of [false, true]) describeInBrowser(isOldEngine ? 'the same work on an old browser engine' : 'work in the background', setUp, (run) => {
+  if (isOldEngine) before(() => run(takeAwayOffscreenCanvas))
 
   test('a thumbnail is a small JPEG, and comes with the size of the photo', async () => {
     const result = await run(async () => {
@@ -72,7 +88,7 @@ describeInBrowser('work in the background', setUp, (run) => {
 
   test('a pattern too fine for the smaller size turns into an even grey', async () => {
     const ranges = await run(async (look) => {
-      const { background, read } = (window as any).bench
+      const { background, read, OffscreenCanvas } = (window as any).bench
       const canvas = new OffscreenCanvas(1000, 500)
       const context = canvas.getContext('2d')!
       context.fillStyle = 'white'
@@ -92,7 +108,7 @@ describeInBrowser('work in the background', setUp, (run) => {
 
   test('a photo is exported at full size, with its edits, crop and rotation', async () => {
     const result = await run(async (look) => {
-      const { background, drawing, read, difference, processImage } = (window as any).bench
+      const { background, drawing, read, difference, processImage, OffscreenCanvas } = (window as any).bench
       const { canvas } = drawing(1200, 800)
       const adjustments = { ...look.adjustments, exposure: 20, clarity: 30, vignette: 50 }
       const exported = await background.ask('exportJpeg', await canvas.convertToBlob(), { adjustments, rotation: 90, crop: 'square' }, 1200)
@@ -162,7 +178,9 @@ describeInBrowser('work in the background', setUp, (run) => {
     })
     assert.deepEqual(order, [4000, 20])
   })
+})
 
+describeInBrowser('the background task', setUp, (run) => {
   test('it ends after a while with nothing to do, and starts again for the next job', async () => {
     const result = await run(async () => {
       const { startBackground, drawing } = (window as any).bench
