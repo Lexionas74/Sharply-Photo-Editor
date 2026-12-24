@@ -42,10 +42,12 @@ export function useUpdates() {
     started.current = true
     void getVersion().then(setCurrentVersion)
     if (!shouldCheck(preferences, Date.now())) return
+    setStatus({ step: 'checking' })
     invoke<Offer | null>('check_for_update').then((offer) => {
       save({ lastCheck: Date.now() })
       if (offer && shouldOffer(preferences, offer.version)) offerUpdate(offer)
-    }, () => {})
+      else setStatus({ step: 'idle' })
+    }, () => setStatus({ step: 'idle' }))
   }, [])
 
   const checkNow = async () => {
