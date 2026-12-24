@@ -235,14 +235,24 @@ fn develop(bytes: &[u8], requested_profile: Option<&str>, size: Size) -> Result<
   Ok(Developed { image, camera_make: raw.clean_make, camera_model: raw.clean_model, profile: profile.name.to_string() })
 }
 
+// The part of the sensor readout that is the photo. Many sensors (Canon's, for
+// example) also record a masked border used for black level calibration, which
+// would otherwise render as a black strip. The camera's own crop comes first, so
+// that a full-size export has exactly the size the camera says it has.
+fn picture_area(raw: &RawImage) -> Rect {
+  [raw.crop_area, raw.active_area]
+    .into_iter()
+    .flatten()
+    .find(|area| !area.is_empty() && area.x() + area.width() <= raw.width && area.y() + area.height() <= raw.height)
+    .unwrap_or_else(|| Rect::new(Point::zero(), raw.dim()))
+}
+
 fn develop_mosaic(raw: &RawImage, profile: CameraProfile, size: Size) -> Result<RgbImage, String> {
   let pixels = match &raw.data {
     RawImageData::Integer(values) => values,
     RawImageData::Float(_) => return Err("Floating-point RAW previews are not supported yet".to_string()),
   };
-  // The sensor is a little larger than the photo: masked pixels around the edge
-  // measure black. Only the area the camera calls the picture is developed.
-  let area = raw.crop_area.or(raw.active_area).unwrap_or_else(|| Rect::new(Point::zero(), raw.dim()));
+  let area = picture_area(raw);
   let cfa = &raw.camera.cfa;
   let white_levels = raw.whitelevel.as_bayer_array();
   let black_levels = raw.blacklevel.as_bayer_array();
@@ -483,6 +493,48 @@ mod tests {
     }
   }
 
+  fn render_preview(fixture: &[u8]) -> image::RgbImage {
+    let result = decode_raw(fixture.to_vec(), None).expect("Camera fixture should decode");
+    image::load_from_memory(&base64_decode(&result.png)).expect("preview PNG should be readable").to_rgb8()
+  }
+
+  #[test]
+  fn canon_preview_excludes_masked_sensor_border() {
+    // The masked border renders at a brightness of 1-9 and the edges of these
+    // photos at over 100, so this separates the two with plenty of margin.
+    const BLACK: u32 = 40;
+    let fixtures: &[(&str, &[u8])] = &[
+      ("1.CR3", include_bytes!("../../RAW IMAGES/canon/1.CR3")),
+      ("2.CR3", include_bytes!("../../RAW IMAGES/canon/2.CR3")),
+      ("3.CR3", include_bytes!("../../RAW IMAGES/canon/3.CR3")),
+    ];
+    for (name, fixture) in fixtures {
+      let preview = render_preview(fixture);
+      let (width, height) = preview.dimensions();
+      let brightness = |x: u32, y: u32| u32::from(*preview.get_pixel(x, y).0.iter().max().unwrap());
+      let column = |x: u32| (0..height).map(|y| brightness(x, y)).sum::<u32>() / height;
+      let row = |y: u32| (0..width).map(|x| brightness(x, y)).sum::<u32>() / width;
+      for inset in 0..4 {
+        for (edge, mean) in [
+          ("left", column(inset)),
+          ("right", column(width - 1 - inset)),
+          ("top", row(inset)),
+          ("bottom", row(height - 1 - inset)),
+        ] {
+          assert!(mean > BLACK, "{name}: {edge} edge is black {inset}px in (mean brightness {mean})");
+        }
+      }
+      assert_eq!((width, height), (2400, 1600), "{name}: unexpected framing");
+    }
+  }
+
+  #[test]
+  fn nikon_and_sony_previews_keep_their_framing() {
+    assert_eq!(render_preview(include_bytes!("../../RAW IMAGES/nikon/DSC_1683.NEF")).dimensions(), (2400, 1600));
+    // The same framing as the 1616x1080 picture shown before, from the full-size one.
+    assert_eq!(render_preview(include_bytes!("../../RAW IMAGES/sony/ANT00569.ARW")).dimensions(), (2400, 1600));
+  }
+
   #[test]
   fn full_size_matches_the_camera_and_the_preview() {
     let fixtures: &[(&str, &[u8], (u32, u32))] = &[
@@ -502,16 +554,6 @@ mod tests {
       let (small, small_full) = (resize(&preview, 60, 40, FilterType::Triangle), resize(&full, 60, 40, FilterType::Triangle));
       let worst = small.iter().zip(small_full.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
       assert!(worst <= 6, "{name}: preview and full size differ by {worst}/255");
-
-      // No strip of masked sensor pixels along any edge.
-      let (width, height) = preview.dimensions();
-      let average = |x: std::ops::Range<u32>, y: std::ops::Range<u32>| {
-        let count = (x.len() * y.len() * 3) as u32;
-        y.flat_map(|y| x.clone().map(move |x| (x, y))).flat_map(|(x, y)| preview.get_pixel(x, y).0).map(u32::from).sum::<u32>() / count
-      };
-      for (edge, x, y) in [("left", 0..4, 0..height), ("right", width - 4..width, 0..height), ("top", 0..width, 0..4), ("bottom", 0..width, height - 4..height)] {
-        assert!(average(x, y) > 12, "{name}: black strip on the {edge}");
-      }
     }
   }
 }
