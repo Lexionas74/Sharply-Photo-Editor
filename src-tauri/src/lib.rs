@@ -1,4 +1,4 @@
-use image::{codecs::png::PngEncoder, imageops::FilterType, DynamicImage, ImageEncoder, ImageFormat, RgbImage};
+use image::{codecs::png::PngEncoder, imageops::{rotate180, rotate270, rotate90, FilterType}, DynamicImage, ImageEncoder, ImageFormat, RgbImage};
 use rawler::{
   decoders::RawDecodeParams,
   formats::tiff::{reader::TiffReader, GenericTiffReader},
@@ -33,6 +33,8 @@ struct Developed {
   camera_make: String,
   camera_model: String,
   profile: String,
+  // Degrees clockwise that the photo was turned to be upright.
+  turn: u32,
 }
 
 // Tauri's IPC serializes command return values as JSON, and serde has no
@@ -64,6 +66,7 @@ struct RawDecodeResult {
   camera_make: String,
   camera_model: String,
   profile: String,
+  turn: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -220,21 +223,48 @@ fn develop_embedded_preview(source: &RawSource, requested_profile: Option<&str>,
     camera_make: camera_make.to_string(),
     camera_model: camera_model.to_string(),
     profile: format!("{} (embedded preview)", camera_profile(requested_profile, camera_make).name),
+    turn: 0,
   })
 }
 
 fn develop(bytes: &[u8], requested_profile: Option<&str>, size: Size) -> Result<Developed, String> {
   let source = RawSource::new_from_slice(bytes);
-  let raw = match rawler::decode(&source, &RawDecodeParams::default()) {
+  let mut developed = develop_as_recorded(&source, requested_profile, size)?;
+  developed.turn = turn_to_upright(&source);
+  developed.image = match developed.turn {
+    90 => rotate90(&developed.image),
+    180 => rotate180(&developed.image),
+    270 => rotate270(&developed.image),
+    _ => developed.image,
+  };
+  Ok(developed)
+}
+
+// Cameras record every photo in the sensor's own direction, and note separately
+// how the camera was held. rawler reads that note but leaves it out of the
+// decoded image (`RawImage::orientation` is nearly always "normal"). The other
+// EXIF values are mirrored photos, which cameras don't take.
+fn turn_to_upright(source: &RawSource) -> u32 {
+  let metadata = rawler::get_decoder(source).and_then(|decoder| decoder.raw_metadata(source, &RawDecodeParams::default()));
+  match metadata.ok().and_then(|metadata| metadata.exif.orientation) {
+    Some(3) => 180,
+    Some(6) => 90,
+    Some(8) => 270,
+    _ => 0,
+  }
+}
+
+fn develop_as_recorded(source: &RawSource, requested_profile: Option<&str>, size: Size) -> Result<Developed, String> {
+  let raw = match rawler::decode(source, &RawDecodeParams::default()) {
     Ok(raw) => raw,
-    Err(error) => return develop_embedded_preview(&source, requested_profile, size, error),
+    Err(error) => return develop_embedded_preview(source, requested_profile, size, error),
   };
   if raw.cpp != 1 {
-    return develop_embedded_preview(&source, requested_profile, size, "this RAW layout is not a Bayer mosaic");
+    return develop_embedded_preview(source, requested_profile, size, "this RAW layout is not a Bayer mosaic");
   }
   let profile = camera_profile(requested_profile, &raw.clean_make);
   let image = develop_mosaic(&raw, profile, size)?;
-  Ok(Developed { image, camera_make: raw.clean_make, camera_model: raw.clean_model, profile: profile.name.to_string() })
+  Ok(Developed { image, camera_make: raw.clean_make, camera_model: raw.clean_model, profile: profile.name.to_string(), turn: 0 })
 }
 
 // The part of the sensor readout that is the photo. Many sensors (Canon's, for
@@ -397,7 +427,7 @@ fn encode_png(image: &RgbImage) -> Result<Vec<u8>, String> {
 fn decode_raw(bytes: Vec<u8>, profile: Option<String>) -> Result<RawDecodeResult, String> {
   let developed = develop(&bytes, profile.as_deref(), Size::Preview)?;
   let png = base64_encode(&encode_png(&developed.image)?);
-  Ok(RawDecodeResult { png, camera_make: developed.camera_make, camera_model: developed.camera_model, profile: developed.profile })
+  Ok(RawDecodeResult { png, camera_make: developed.camera_make, camera_model: developed.camera_model, profile: developed.profile, turn: developed.turn })
 }
 
 // Develops a photo again at full size, for exporting. The file arrives as the
@@ -446,7 +476,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
   use super::{decode_raw, develop, Size, PREVIEW_EDGE};
-  use image::imageops::{resize, FilterType};
+  use image::imageops::{resize, rotate180, rotate270, rotate90, FilterType};
 
   // Only needed to verify `base64_encode`'s output in tests; the app never
   // needs to decode base64 on the Rust side (the frontend does that).
@@ -568,5 +598,38 @@ mod tests {
       let worst = small.iter().zip(small_full.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
       assert!(worst <= 6, "{name}: preview and full size differ by {worst}/255");
     }
+  }
+
+  // The same photo as the camera would have saved it when held another way:
+  // only the orientation at the start of the file is different.
+  fn with_orientation(fixture: &[u8], orientation: u8) -> Vec<u8> {
+    let entry = b"\x12\x01\x03\x00\x01\x00\x00\x00\x01\x00";
+    let position = fixture.windows(entry.len()).position(|bytes| bytes == entry).expect("fixture should record an orientation");
+    let mut turned = fixture.to_vec();
+    turned[position + 8] = orientation;
+    turned
+  }
+
+  #[test]
+  fn photos_taken_sideways_or_upside_down_open_upright() {
+    let canon: &[u8] = include_bytes!("../../RAW IMAGES/canon/1.CR3");
+    let nikon: &[u8] = include_bytes!("../../RAW IMAGES/nikon/DSC_1683.NEF");
+    let sony: &[u8] = include_bytes!("../../RAW IMAGES/sony/ANT00569.ARW");
+    let level = |fixture| develop(fixture, None, Size::Preview).expect("preview should develop");
+    let turned = |fixture, orientation| develop(&with_orientation(fixture, orientation), None, Size::Preview).expect("preview should develop");
+
+    assert_eq!(level(canon).turn, 0);
+    let clockwise = turned(canon, 6);
+    assert_eq!(clockwise.turn, 90);
+    assert!(clockwise.image == rotate90(&level(canon).image), "Canon should be turned clockwise");
+    let anticlockwise = turned(nikon, 8);
+    assert_eq!(anticlockwise.turn, 270);
+    assert!(anticlockwise.image == rotate270(&level(nikon).image), "Nikon should be turned anticlockwise");
+    let upside_down = turned(sony, 3);
+    assert_eq!(upside_down.turn, 180);
+    assert!(upside_down.image == rotate180(&level(sony).image), "Sony should be turned the right way up");
+
+    let full = develop(&with_orientation(canon, 6), None, Size::Full).expect("full size should develop").image;
+    assert_eq!(full.dimensions(), (4000, 6000));
   }
 }

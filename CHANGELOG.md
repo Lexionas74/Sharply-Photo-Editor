@@ -3,6 +3,10 @@
 Each version's list is published with its release. The first four lines are
 shown inside the app, so they come first and stay short.
 
+## 0.3.2
+
+- Vertical RAW photos now open upright. Any you had already rotated stay as you left them.
+
 ## 0.3.1
 
 - RAW photos export at the camera's full size, instead of a smaller preview.

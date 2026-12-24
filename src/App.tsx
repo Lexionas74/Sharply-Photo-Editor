@@ -10,7 +10,7 @@ import { isUnedited, loadImage, Look, renderPhoto } from './renderPhoto'
 import { CameraProfileKey, Edits, Photo, photoKey, useLibrary } from './library'
 import { Check, ChevronRight, Download, ImagePlus, Minus, Plus, RotateCcw, RotateCw, Upload } from 'lucide-react'
 
-type RawDecodeResponse = { png: string; camera_make: string; camera_model: string; profile: string }
+type RawDecodeResponse = { png: string; camera_make: string; camera_model: string; profile: string; turn: number }
 
 const RAW_EXTENSIONS = ['cr1', 'cr2', 'cr3', 'crw', 'nef', 'nrw', 'arw', 'srf', 'sr2', 'dng']
 
@@ -161,8 +161,10 @@ function App() {
           cameraMake: rawDetails?.camera_make,
           cameraModel: rawDetails?.camera_model,
           profile: rawDetails?.profile,
+          turn: rawDetails?.turn,
         }
         importedKeys.current.add(key)
+        library.matchTurn(key, rawDetails?.turn ?? 0)
         setPhotos((current) => [...current, importedPhoto])
         if (importedCount === 0) library.open('recent')
         importedCount += 1

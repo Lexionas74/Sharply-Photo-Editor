@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { initialAdjustments } from './imageAdjustments'
 import { isUnedited, Look } from './renderPhoto'
+import { remeasureRotation } from './uprightRotation'
 
 export type Photo = {
   key: string
@@ -14,11 +15,14 @@ export type Photo = {
   cameraMake?: string
   cameraModel?: string
   profile?: string
+  turn?: number
 }
 
 export type Marks = { rating: number; favorite: boolean; flagged: boolean; keywords: string[] }
 export type CameraProfileKey = 'auto' | 'canon' | 'nikon' | 'sony' | 'fujifilm' | 'panasonic' | 'olympus' | 'pentax' | 'leica'
-export type Edits = Look & { profile: CameraProfileKey }
+// `turn` is how far Sharply had turned the photo itself, in degrees clockwise,
+// when `rotation` was chosen.
+export type Edits = Look & { profile: CameraProfileKey; turn?: number }
 export type Collection = { name: string; photoKeys: string[] }
 export type Source = 'all' | 'rated' | 'favorites' | 'recent' | `collection:${string}`
 export type Filter = 'all' | 'unrated' | 'flagged'
@@ -97,7 +101,17 @@ export function useLibrary(photos: Photo[]) {
   const edit = (photo: Photo, change: (current: Edits) => Partial<Edits>) => {
     setCatalog((catalog) => {
       const current = catalog.edits[photo.key] ?? NO_EDITS
-      return { ...catalog, edits: { ...catalog.edits, [photo.key]: { ...current, ...change(current) } } }
+      return { ...catalog, edits: { ...catalog.edits, [photo.key]: { ...current, turn: photo.turn, ...change(current) } } }
+    })
+  }
+
+  // Call when a photo is imported, with how far it was turned to be upright.
+  const matchTurn = (key: string, turn: number) => {
+    setCatalog((catalog) => {
+      const edits = catalog.edits[key]
+      const savedAt = edits?.turn ?? 0
+      if (!edits || savedAt === turn) return catalog
+      return { ...catalog, edits: { ...catalog.edits, [key]: { ...edits, turn, rotation: remeasureRotation(edits.rotation, savedAt, turn) } } }
     })
   }
 
@@ -149,7 +163,7 @@ export function useLibrary(photos: Photo[]) {
     collections: catalog.collections,
     hasSavedWork: [catalog.collections, catalog.marks, catalog.edits].some((saved) => Object.keys(saved).length > 0),
     source, filter, sort, filtered, visible, selected,
-    marksOf, editsOf, isEdited, photosIn, open, setFilter, setSort, select, mark, edit, resetEdits, addKeywords, createCollection, deleteCollection, toggleInCollection, search,
+    marksOf, editsOf, isEdited, photosIn, open, setFilter, setSort, select, mark, edit, matchTurn, resetEdits, addKeywords, createCollection, deleteCollection, toggleInCollection, search,
   }
 }
 
