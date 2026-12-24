@@ -13,6 +13,11 @@ export function UpdateMenu({ updates }: { updates: Updates }) {
 
   if (!updates.available) return null
 
+  const showCard = () => {
+    menu.current?.hidePopover()
+    updates.showCard()
+  }
+
   return (
     <>
       <button className="button outline small square" popoverTarget="update-menu" title="Updates"><RefreshCw size={16} /></button>
@@ -20,7 +25,7 @@ export function UpdateMenu({ updates }: { updates: Updates }) {
         <h2>Updates</h2>
         <p>You have Sharply {updates.currentVersion}.</p>
         {'offer' in status
-          ? <button className="button outline small" onClick={updates.showCard}>Show Sharply {status.offer.version}</button>
+          ? <button className="button outline small" onClick={showCard}>Show Sharply {status.offer.version}</button>
           : <button className="button outline small" disabled={status.step === 'checking'} onClick={() => void updates.checkNow()}>{status.step === 'checking' ? 'Checking...' : 'Check now'}</button>}
         <p role="status">
           {status.step === 'upToDate' && "That's the newest version."}
