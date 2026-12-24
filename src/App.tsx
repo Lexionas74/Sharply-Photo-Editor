@@ -1,30 +1,25 @@
 import { ChangeEvent, DragEvent, useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { Adjustments, initialAdjustments, isNeutral, processImage } from './imageAdjustments'
+import { AdjustmentSlider } from './AdjustmentSlider'
+import { Header } from './Header'
 import {
-  Aperture,
-  ArrowLeft,
   Check,
   ChevronDown,
   ChevronRight,
   CircleHelp,
-  Crop,
-  Command,
+  Download,
   Folder,
   Grid2X2,
   Heart,
   ImagePlus,
-  LayoutPanelLeft,
-  Menu,
-  PanelRight,
-  Maximize2,
+  List,
   Minus,
+  PanelRight,
   Plus,
   RotateCcw,
   RotateCw,
-  Search,
   SlidersHorizontal,
-  Sparkles,
   Star,
   Tag,
   Upload,
@@ -44,6 +39,8 @@ type Photo = {
 
 type CameraProfileKey = 'auto' | 'canon' | 'nikon' | 'sony' | 'fujifilm' | 'panasonic' | 'olympus' | 'pentax' | 'leica'
 type RawDecodeResponse = { png: string; camera_make: string; camera_model: string; profile: string }
+
+const RAW_EXTENSIONS = ['cr1', 'cr2', 'cr3', 'crw', 'nef', 'nrw', 'arw', 'srf', 'sr2', 'dng']
 
 // Decodes the base64 PNG the Rust side now returns. Base64 (a single
 // string) is far cheaper to send over Tauri's IPC bridge than the previous
@@ -124,21 +121,37 @@ function App() {
   const [rotation, setRotation] = useState(0)
   const [crop, setCrop] = useState<'original' | 'square' | 'portrait' | 'wide'>('original')
   const [isFullscreen, setIsFullscreen] = useState(false)
-  const [searchOpen, setSearchOpen] = useState(false)
   const [importError, setImportError] = useState('')
   const [importStatus, setImportStatus] = useState('')
   const [cameraProfile, setCameraProfile] = useState<CameraProfileKey>('auto')
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const searchRef = useRef<HTMLInputElement>(null)
   const photoUrls = useRef<string[]>([])
   const selectedPhoto = photos[activePhoto]
 
   useEffect(() => () => photoUrls.current.forEach((url) => URL.revokeObjectURL(url)), [])
 
+  useEffect(() => {
+    const handleShortcut = (event: KeyboardEvent) => {
+      if (!event.ctrlKey && !event.metaKey) return
+      const key = event.key.toLowerCase()
+      if (key === 'k') {
+        event.preventDefault()
+        searchRef.current?.focus()
+      } else if (key === 'd' && photos.length) {
+        event.preventDefault()
+        setView('edit')
+      }
+    }
+    window.addEventListener('keydown', handleShortcut)
+    return () => window.removeEventListener('keydown', handleShortcut)
+  }, [photos.length])
+
   const importFiles = async (files: File[]) => {
     setImportError('')
     const candidates = files.filter((file) => {
       const extension = file.name.split('.').pop()?.toLowerCase() ?? ''
-      const isRaw = ['cr1', 'cr2', 'cr3', 'crw', 'nef', 'nrw', 'arw', 'srf', 'sr2', 'dng'].includes(extension)
+      const isRaw = RAW_EXTENSIONS.includes(extension)
       return isRaw || file.type.startsWith('image/')
     })
     let importedCount = 0
@@ -146,7 +159,7 @@ function App() {
     setImportStatus(candidates.length > 1 ? `Importing 0 of ${candidates.length} photos...` : '')
     for (const file of candidates) {
       const extension = file.name.split('.').pop()?.toLowerCase() ?? ''
-      const isRaw = ['cr1', 'cr2', 'cr3', 'crw', 'nef', 'nrw', 'arw', 'srf', 'sr2', 'dng'].includes(extension)
+      const isRaw = RAW_EXTENSIONS.includes(extension)
       try {
         let src: string
         let rawBytes: Uint8Array | undefined
@@ -215,7 +228,7 @@ function App() {
     event.target.value = ''
   }
 
-  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+  const handleDrop = (event: DragEvent<HTMLElement>) => {
     event.preventDefault()
     setIsDragging(false)
     void importFiles(Array.from(event.dataTransfer.files))
@@ -272,92 +285,241 @@ function App() {
     }
   }
 
-  if (view === 'edit' && selectedPhoto) {
+  const searchPhotos = (value: string) => {
+    const query = value.toLowerCase()
+    if (query) setActivePhoto(Math.max(0, photos.findIndex((photo) => photo.fileName.toLowerCase().includes(query))))
+  }
+
+  const openFilePicker = () => fileInputRef.current?.click()
+  const photoCount = `${photos.length} ${photos.length === 1 ? 'photo' : 'photos'}`
+  const isDeveloping = view === 'edit' && selectedPhoto !== undefined
+
+  const sliders = (items: readonly (readonly [keyof Adjustments, string])[], min?: number) => items.map(([name, label]) => (
+    <AdjustmentSlider key={name} label={label} min={min} value={adjustments[name]} onChange={(value) => updateAdjustment(name, value)} />
+  ))
+
+  const header = (
+    <>
+      <Header view={isDeveloping ? 'edit' : 'library'} canDevelop={Boolean(selectedPhoto)} isFullscreen={isFullscreen} searchRef={searchRef} onNavigate={setView} onSearch={searchPhotos} onToggleFullscreen={() => void toggleFullscreen()}>
+        {isDeveloping
+          ? <button className="button primary small" onClick={() => setView('library')}><Check size={16} /> Done</button>
+          : <button className="button primary small" disabled={Boolean(importStatus)} onClick={openFilePicker}><ImagePlus size={16} /> {importStatus ? 'Importing...' : 'Import photos'}</button>}
+      </Header>
+      <input ref={fileInputRef} className="file-input" type="file" accept={['image/*', ...RAW_EXTENSIONS.map((extension) => `.${extension}`)].join(',')} multiple onChange={handleFileChange} />
+    </>
+  )
+
+  const importMessages = (
+    <>
+      {importStatus && <div className="notice" role="status">{importStatus}</div>}
+      {importError && <div className="notice error" role="alert">Could not import RAW file. {importError}</div>}
+    </>
+  )
+
+  if (isDeveloping) {
     return (
-      <main className="develop-shell">
-        <header className="develop-topbar">
-          <div className="develop-brand"><Aperture size={19} /><strong>sharply</strong><span>DEVELOP</span></div>
-          <div className="develop-photo-name"><span>{activePhoto + 1} / {photos.length}</span><strong>{selectedPhoto.title}</strong></div>
-          <div className="develop-actions"><button className="develop-back" onClick={() => setView('library')}><ArrowLeft size={15} /> Library</button><button className="icon-button" onClick={resetAdjustments} title="Reset adjustments"><RotateCcw size={16} /></button><button className="apply-button" onClick={() => setView('library')}><Check size={15} /> Done</button></div>
-        </header>
-        <section className="develop-stage">
-          <div className="canvas-toolbar"><div className="canvas-context"><span className="eyebrow">Local import</span><span>{selectedPhoto.fileName}</span></div><div className="canvas-tools"><button className={showBefore ? 'tool-button active' : 'tool-button'} onClick={() => setShowBefore((current) => !current)}>Before</button><button className={zoom === 1 ? 'tool-button active' : 'tool-button'} onClick={() => setZoom(1)}>Fit</button><button className={zoom === 1.5 ? 'tool-button active' : 'tool-button'} onClick={() => setZoom(1.5)}>100%</button><button className="icon-button" onClick={() => setZoom((current) => Math.max(.7, current - .1))}><Minus size={15} /></button><span className="zoom-label">{Math.round(zoom * 100)}%</span><button className="icon-button" onClick={() => setZoom((current) => Math.min(2, current + .1))}><Plus size={15} /></button><button className="icon-button" onClick={() => setRotation((current) => current + 90)} title="Rotate 90 degrees"><RotateCw size={15} /></button><button className="icon-button" onClick={toggleFullscreen} title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen canvas'}><Maximize2 size={15} /></button></div></div>
-          <div className={`develop-canvas crop-${crop}`}><img style={{ transform: `scale(${zoom}) rotate(${rotation}deg)` }} src={(showBefore ? selectedPhoto.src : processedSrc) ?? selectedPhoto.src} alt={selectedPhoto.title} /><div className="canvas-badge">{showBefore ? 'Before' : 'Live preview'}</div></div>
-          <div className="filmstrip"><button className="film-import" onClick={() => fileInputRef.current?.click()}><ImagePlus size={18} /><span>Import</span></button>{photos.map((photo, index) => <button className={`film-thumb ${activePhoto === index ? 'active' : ''}`} key={`${photo.fileName}-film-${index}`} onClick={() => { setActivePhoto(index); setShowBefore(false) }}><img src={photo.src} alt={photo.title} /><span>{index + 1}</span></button>)}</div>
-        </section>
-        <aside className="develop-panel"><div className="panel-heading"><div><span className="eyebrow">Develop</span><h1>Basic</h1></div><span className="raw-label">{selectedPhoto.kind}</span></div><div className="develop-section"><div className="section-heading"><span>Tone</span><button onClick={resetAdjustments}>Reset</button></div>{([['exposure', 'Exposure'], ['contrast', 'Contrast'], ['highlights', 'Highlights'], ['shadows', 'Shadows'], ['whites', 'Whites'], ['blacks', 'Blacks']] as const).map(([name, label]) => <label className="develop-adjustment" key={name}><span>{label}</span><input type="range" min="-100" max="100" value={adjustments[name]} onChange={(event) => updateAdjustment(name, Number(event.target.value))} /><output>{adjustments[name] > 0 ? '+' : ''}{adjustments[name]}</output></label>)}</div><div className="develop-section"><div className="section-heading"><span>Color</span></div>{selectedPhoto.kind === 'RAW' && <label className="develop-adjustment profile-adjustment"><span>Camera profile</span><select value={cameraProfile} onChange={(event) => void changeCameraProfile(event.target.value as CameraProfileKey)}><option value="auto">Auto (camera)</option><option value="canon">Canon Camera Color</option><option value="nikon">Nikon Camera Color</option><option value="sony">Sony Camera Color</option><option value="fujifilm">Fujifilm Camera Color</option><option value="panasonic">Panasonic Camera Color</option><option value="olympus">Olympus Camera Color</option><option value="pentax">Pentax Camera Color</option><option value="leica">Leica Camera Color</option></select><output title={selectedPhoto.profile}>{selectedPhoto.profile?.replace(' Camera Color', '') ?? 'Embedded'}</output></label>}{([['temperature', 'Temperature'], ['tint', 'Tint'], ['vibrance', 'Vibrance'], ['saturation', 'Saturation']] as const).map(([name, label]) => <label className="develop-adjustment" key={name}><span>{label}</span><input type="range" min="-100" max="100" value={adjustments[name]} onChange={(event) => updateAdjustment(name, Number(event.target.value))} /><output>{adjustments[name] > 0 ? '+' : ''}{adjustments[name]}</output></label>)}</div><div className="develop-section"><div className="section-heading"><span>Presence</span><Sparkles size={14} /></div>{([['texture', 'Texture'], ['clarity', 'Clarity'], ['dehaze', 'Dehaze']] as const).map(([name, label]) => <label className="develop-adjustment" key={name}><span>{label}</span><input type="range" min="-100" max="100" value={adjustments[name]} onChange={(event) => updateAdjustment(name, Number(event.target.value))} /><output>{adjustments[name] > 0 ? '+' : ''}{adjustments[name]}</output></label>)}</div><div className="develop-section"><div className="section-heading"><span>Detail</span><ChevronDown size={14} /></div>{([['sharpening', 'Sharpening'], ['noiseReduction', 'Noise reduction']] as const).map(([name, label]) => <label className="develop-adjustment" key={name}><span>{label}</span><input type="range" min="0" max="100" value={adjustments[name]} onChange={(event) => updateAdjustment(name, Number(event.target.value))} /><output>{adjustments[name]}</output></label>)}</div><div className="develop-section"><div className="section-heading"><span>Effects</span></div><label className="develop-adjustment"><span>Vignette</span><input type="range" min="0" max="100" value={adjustments.vignette} onChange={(event) => updateAdjustment('vignette', Number(event.target.value))} /><output>{adjustments.vignette}</output></label></div><div className="develop-section crop-controls"><div className="section-heading"><span><Crop size={14} /> Crop & rotate</span></div><div className="crop-buttons">{([['original', 'Original'], ['square', '1:1'], ['portrait', '4:5'], ['wide', '16:9']] as const).map(([value, label]) => <button className={crop === value ? 'tool-button active' : 'tool-button'} key={value} onClick={() => setCrop(value)}>{label}</button>)}<button className="tool-button" onClick={() => setRotation((current) => current + 90)}><RotateCw size={13} /> Rotate</button></div></div><div className="develop-panel-footer"><span>Non-destructive preview</span><button onClick={() => setView('library')}>Return to Library</button></div></aside>
-      </main>
+      <div className="shell develop">
+        {header}
+        <main className="stage">
+          <div className="stage-toolbar">
+            <div className="breadcrumb">
+              <button onClick={() => setView('library')}>Library</button>
+              <ChevronRight size={14} />
+              <strong>{selectedPhoto.title}</strong>
+              <span className="count">{activePhoto + 1} / {photos.length}</span>
+              <span className="badge">{showBefore ? 'Before' : 'Live preview'}</span>
+            </div>
+            <div className="stage-tools">
+              <button className="button outline small" aria-pressed={showBefore} onClick={() => setShowBefore((current) => !current)}>Before</button>
+              <div className="toggle-group">
+                <button aria-pressed={zoom === 1} onClick={() => setZoom(1)}>Fit</button>
+                <button aria-pressed={zoom === 1.5} onClick={() => setZoom(1.5)}>100%</button>
+              </div>
+              <div className="zoom">
+                <button className="button ghost small square" onClick={() => setZoom((current) => Math.max(.7, current - .1))} title="Zoom out"><Minus size={16} /></button>
+                <span>{Math.round(zoom * 100)}%</span>
+                <button className="button ghost small square" onClick={() => setZoom((current) => Math.min(2, current + .1))} title="Zoom in"><Plus size={16} /></button>
+              </div>
+            </div>
+          </div>
+          {importMessages}
+          <div className={`canvas crop-${crop}`}>
+            <img style={{ transform: `scale(${zoom}) rotate(${rotation}deg)` }} src={(showBefore ? selectedPhoto.src : processedSrc) ?? selectedPhoto.src} alt={selectedPhoto.title} />
+          </div>
+          <div className="filmstrip">
+            <button className="film-import" disabled={Boolean(importStatus)} onClick={openFilePicker}><Plus size={16} />Import</button>
+            {photos.map((photo, index) => (
+              <button className="film-thumb" aria-pressed={activePhoto === index} key={`${photo.fileName}-film-${index}`} onClick={() => { setActivePhoto(index); setShowBefore(false) }}>
+                <img src={photo.src} alt={photo.title} />
+              </button>
+            ))}
+          </div>
+        </main>
+
+        <aside className="panel">
+          <div className="panel-head">
+            <span className="field-label">Controls</span>
+            <button className="button outline small" onClick={resetAdjustments}><RotateCcw size={16} /> Reset</button>
+            <button className="button primary small" onClick={exportPhoto}><Download size={16} /> Export</button>
+          </div>
+          <section>
+            <h2>Tone</h2>
+            {sliders([['exposure', 'Exposure'], ['contrast', 'Contrast'], ['highlights', 'Highlights'], ['shadows', 'Shadows'], ['whites', 'Whites'], ['blacks', 'Blacks']])}
+          </section>
+          <section>
+            <h2>Color</h2>
+            {selectedPhoto.kind === 'RAW' && (
+              <label className="profile">
+                <span className="field-label">Camera profile</span>
+                <span className="field-label" title={selectedPhoto.profile}>{selectedPhoto.profile?.replace(' Camera Color', '') ?? 'Embedded'}</span>
+                <select value={cameraProfile} onChange={(event) => void changeCameraProfile(event.target.value as CameraProfileKey)}>
+                  <option value="auto">Auto (camera)</option>
+                  <option value="canon">Canon Camera Color</option>
+                  <option value="nikon">Nikon Camera Color</option>
+                  <option value="sony">Sony Camera Color</option>
+                  <option value="fujifilm">Fujifilm Camera Color</option>
+                  <option value="panasonic">Panasonic Camera Color</option>
+                  <option value="olympus">Olympus Camera Color</option>
+                  <option value="pentax">Pentax Camera Color</option>
+                  <option value="leica">Leica Camera Color</option>
+                </select>
+              </label>
+            )}
+            {sliders([['temperature', 'Temperature'], ['tint', 'Tint'], ['vibrance', 'Vibrance'], ['saturation', 'Saturation']])}
+          </section>
+          <section>
+            <h2>Presence</h2>
+            {sliders([['texture', 'Texture'], ['clarity', 'Clarity'], ['dehaze', 'Dehaze']])}
+          </section>
+          <section>
+            <h2>Detail</h2>
+            {sliders([['sharpening', 'Sharpening'], ['noiseReduction', 'Noise reduction']], 0)}
+          </section>
+          <section>
+            <h2>Effects</h2>
+            {sliders([['vignette', 'Vignette']], 0)}
+          </section>
+          <section>
+            <h2>Crop &amp; rotate</h2>
+            <div className="ratio-buttons">
+              {([['original', 'Original'], ['square', '1:1'], ['portrait', '4:5'], ['wide', '16:9']] as const).map(([value, label]) => (
+                <button className="button secondary small" aria-pressed={crop === value} key={value} onClick={() => setCrop(value)}>{label}</button>
+              ))}
+              <button className="button outline small" onClick={() => setRotation((current) => current + 90)}><RotateCw size={16} /> Rotate</button>
+            </div>
+          </section>
+          <p className="panel-note">Edits are a preview. Your original file isn't changed.</p>
+        </aside>
+      </div>
+    )
+  }
+
+  const dropTarget = {
+    onDragOver: (event: DragEvent<HTMLElement>) => { event.preventDefault(); setIsDragging(true) },
+    onDragLeave: () => setIsDragging(false),
+    onDrop: handleDrop,
+  }
+
+  if (!selectedPhoto) {
+    return (
+      <div className="shell empty">
+        {header}
+        <main className="empty-library" {...dropTarget}>
+          <h1>Import your photos</h1>
+          {importMessages}
+          <div className={`dropzone ${isDragging ? 'dragging' : ''}`}>
+            <span className="dropzone-icon"><Upload size={24} /></span>
+            <h2>Drop photos here</h2>
+            <p>RAW or JPG files straight from your camera. They're edited on this computer and never uploaded.</p>
+            <button className="button outline" disabled={Boolean(importStatus)} onClick={openFilePicker}>Choose photos</button>
+          </div>
+        </main>
+      </div>
     )
   }
 
   return (
-    <main className="app-shell">
+    <div className="shell library">
+      {header}
       <aside className="sidebar">
-        <div className="brand-mark"><Aperture size={20} strokeWidth={2.4} /><span>sharply</span><small>PHOTO EDITOR</small></div>
-        <button className="import-button" disabled={Boolean(importStatus)} onClick={() => fileInputRef.current?.click()}><ImagePlus size={16} /> {importStatus ? 'Importing...' : 'Import photos'} <span>+</span></button>
-        <input ref={fileInputRef} className="file-input" type="file" accept="image/*,.raw,.dng,.cr2,.nef,.arw" multiple onChange={handleFileChange} />
-
-        <nav className="primary-nav" aria-label="Primary navigation">
-          <button className="nav-item active" onClick={() => setView('library')}><Grid2X2 size={17} /> Library <span>{photos.length}</span></button>
-          <button className="nav-item" disabled={!selectedPhoto} onClick={() => setView('edit')}><SlidersHorizontal size={17} /> Develop</button>
-        </nav>
-
-        <div className="sidebar-section">
-          <div className="section-label">Catalog <ChevronDown size={14} /></div>
-          <button className="collection-item"><Folder size={16} /> All photos <span>{photos.length}</span></button>
-          <button className="collection-item"><Star size={16} /> Rated <span>0</span></button>
-          <button className="collection-item"><Heart size={16} /> Favorites <span>0</span></button>
-        </div>
-        <div className="sidebar-section">
-          <div className="section-label">Collections <ChevronDown size={14} /></div>
-          <button className="collection-item"><span className="folder-swatch ochre" /> Recent imports <span>{photos.length}</span></button>
-          <button className="new-collection"><span>+</span> New collection</button>
-        </div>
-
+        <section>
+          <h2>Catalog</h2>
+          <button className="side-link" aria-current="true"><Folder size={16} /> All photos <span>{photos.length}</span></button>
+          <button className="side-link"><Star size={16} /> Rated <span>0</span></button>
+          <button className="side-link"><Heart size={16} /> Favorites <span>0</span></button>
+        </section>
+        <section>
+          <h2>Collections</h2>
+          <button className="side-link"><ImagePlus size={16} /> Recent imports <span>{photos.length}</span></button>
+          <button className="side-link"><Plus size={16} /> New collection</button>
+        </section>
         <div className="sidebar-footer">
-          <button className="footer-button"><CircleHelp size={16} /> Help center</button>
-          <div className="storage"><div><span>Local storage</span><strong>{photos.length ? `${photos.length} photo${photos.length === 1 ? '' : 's'}` : 'No photos yet'}</strong></div><div className="storage-track"><span style={{ width: `${Math.min(photos.length * 4, 100)}%` }} /></div></div>
+          <button className="side-link"><CircleHelp size={16} /> Help center</button>
+          <div className="storage">
+            <span>Local storage</span><strong>{photoCount}</strong>
+            <div className="storage-track"><span style={{ width: `${Math.min(photos.length * 4, 100)}%` }} /></div>
+          </div>
         </div>
       </aside>
 
-      <section className="workspace">
-        <header className="topbar">
-          <div className="crumb"><span>Sharply / Library</span><ChevronRight size={14} /><strong>{photos.length ? 'Recent imports' : 'No collection selected'}</strong></div>
-          <div className="top-actions"><button className="icon-button" onClick={() => setSearchOpen((current) => !current)} title="Search imports"><Search size={17} /></button><button className="icon-button" onClick={toggleFullscreen} title="Fullscreen app"><Menu size={17} /></button><div className="avatar">SC</div></div>
-        </header>
-
-        {searchOpen && <div className="search-popover"><Search size={15} /><input autoFocus placeholder="Search imported photos" onChange={(event) => { const query = event.target.value.toLowerCase(); if (query) setActivePhoto(Math.max(0, photos.findIndex((photo) => photo.fileName.toLowerCase().includes(query)))) }} /></div>}
-
-        <div className="content-area">
-          {importStatus && <div className="import-progress" role="status">{importStatus}</div>}
-          {importError && <div className="import-error" role="alert">Could not import RAW file. {importError}</div>}
-          <div className="content-header">
-            <div><p className="eyebrow">Library / {photos.length} {photos.length === 1 ? 'photo' : 'photos'}</p><h1>Recent imports</h1></div>
-            <div className="header-actions"><button className="outline-button" disabled={!selectedPhoto} onClick={() => window.prompt('Add a keyword to this photo') }><Tag size={15} /> Add tags</button><button className="solid-button" disabled={!selectedPhoto} onClick={exportPhoto}><Upload size={15} /> Export</button></div>
+      <main className="content" {...dropTarget}>
+        <div className="breadcrumb"><span>Library</span><ChevronRight size={14} /><strong>Recent imports</strong></div>
+        <div className="content-head">
+          <div>
+            <h1>Recent imports</h1>
+            <p>{photoCount}</p>
           </div>
-
-          <div className="toolbar"><div className="filter-group"><button className="filter active">All <span>{photos.length}</span></button><button className="filter">Unrated <span>{photos.length}</span></button><button className="filter">Flagged <span>0</span></button></div><div className="view-options"><button className="view-button active"><Grid2X2 size={16} /></button><button className="view-button"><LayoutPanelLeft size={16} /></button><span className="sort-label">Sort by <strong>Import date</strong><ChevronDown size={14} /></span></div></div>
-
-          <div className={`photo-grid ${isDragging ? 'dragging' : ''}`} onDragOver={(event) => { event.preventDefault(); setIsDragging(true) }} onDragLeave={() => setIsDragging(false)} onDrop={handleDrop}>
-            {photos.length ? photos.map((photo, index) => <button className={`photo-card ${activePhoto === index ? 'selected' : ''}`} key={`${photo.fileName}-${index}`} onClick={() => setActivePhoto(index)}><img src={photo.src} alt={photo.title} /><span className="photo-badge">{photo.kind}</span><span className="photo-caption"><strong>{photo.title}</strong><small>{photo.location}</small></span></button>) : <div className="empty-library"><ImagePlus size={27} /><h2>Your library is empty</h2><p>Import photos from your computer to start editing.</p><button className="solid-button" onClick={() => fileInputRef.current?.click()}><Upload size={15} /> Choose photos</button><span>or drag image files here</span></div>}
+          <div className="content-actions">
+            <button className="button outline" onClick={() => window.prompt('Add a keyword to this photo')}><Tag size={16} /> Add tags</button>
+            <button className="button primary" onClick={exportPhoto}><Download size={16} /> Export</button>
           </div>
         </div>
-      </section>
+        {importMessages}
+        <div className="toolbar">
+          <div className="toggle-group">
+            <button aria-pressed="true">All <span>{photos.length}</span></button>
+            <button aria-pressed="false">Unrated <span>{photos.length}</span></button>
+            <button aria-pressed="false">Flagged <span>0</span></button>
+          </div>
+          <span className="sort">Sort by import date <ChevronDown size={16} /></span>
+          <div className="toggle-group">
+            <button aria-pressed="true"><Grid2X2 size={16} /> Grid view</button>
+            <button aria-pressed="false"><List size={16} /> List view</button>
+          </div>
+        </div>
+        <div className={`photo-grid ${isDragging ? 'dragging' : ''}`}>
+          {photos.map((photo, index) => (
+            <button className="photo-card" aria-pressed={activePhoto === index} key={`${photo.fileName}-${index}`} onClick={() => setActivePhoto(index)}>
+              <span className="photo-image"><img src={photo.src} alt="" /><span className="badge">{photo.kind}</span></span>
+              <span className="photo-source">{photo.location}</span>
+              <span className="photo-title">{photo.title}</span>
+            </button>
+          ))}
+        </div>
+      </main>
 
-      <aside className={`inspector ${view === 'edit' ? 'editing' : ''} ${!selectedPhoto ? 'empty-inspector' : ''}`}>
-        {selectedPhoto ? <><div className="inspector-head"><div><span className="eyebrow">Selected photo</span><h2>{selectedPhoto.title}</h2></div><button className="icon-button"><PanelRight size={17} /></button></div>
-        <div className="preview-frame"><img className="inspector-image" src={(view === 'edit' ? processedSrc : selectedPhoto.src) ?? selectedPhoto.src} alt={selectedPhoto.title} />{view === 'edit' && <span className="preview-state">Live preview</span>}</div>
-        <button className="develop-button" onClick={() => setView(view === 'edit' ? 'library' : 'edit')}><SlidersHorizontal size={16} /> {view === 'edit' ? 'Back to Library' : 'Open in Develop'} <Command size={14} /><span>D</span></button>
-        {view === 'edit' && <div className="adjustment-panel">
-          <div className="adjustment-heading"><span>Basic adjustments</span><button onClick={resetAdjustments}>Reset</button></div>
-          {([['exposure', 'Exposure'], ['contrast', 'Contrast'], ['temperature', 'Temperature'], ['tint', 'Tint']] as const).map(([name, label]) => <label className="adjustment" key={name}><span>{label}</span><input type="range" min="-100" max="100" value={adjustments[name]} onChange={(event) => updateAdjustment(name, Number(event.target.value))} /><output>{adjustments[name] > 0 ? '+' : ''}{adjustments[name]}</output></label>)}
-        </div>}
-        <div className="inspector-block"><div className="metadata-row"><span>File</span><strong>{selectedPhoto.fileName}</strong></div><div className="metadata-row"><span>Source</span><strong>Local import</strong></div><div className="metadata-row"><span>Format</span><strong>{selectedPhoto.kind}</strong></div></div>
-        <div className="inspector-block keywords"><div className="block-title"><span>Keywords</span><button>+ Add</button></div><div className="keyword-list"><span>mountains</span><span>morning</span><span>mist</span></div></div>
-        <div className="inspector-block rating"><div className="block-title"><span>Rating</span><span className="stars">★★★★★</span></div></div>
-        </> : <div className="inspector-empty"><PanelRight size={26} /><span>No photo selected</span><small>Import an image to inspect and edit it.</small></div>}
+      <aside className="panel">
+        <div className="panel-head">
+          <span className="field-label">Selected photo</span>
+          <button className="button ghost small square"><PanelRight size={16} /></button>
+        </div>
+        <img className="panel-image" src={selectedPhoto.src} alt={selectedPhoto.title} />
+        <h1>{selectedPhoto.title}</h1>
+        <button className="button primary wide" onClick={() => setView('edit')}><SlidersHorizontal size={16} /> Open in Develop <kbd>Ctrl D</kbd></button>
+        <dl>
+          <div><dt>File</dt><dd>{selectedPhoto.fileName}</dd></div>
+          <div><dt>Source</dt><dd>Local import</dd></div>
+          <div><dt>Format</dt><dd>{selectedPhoto.kind}</dd></div>
+        </dl>
+        <section>
+          <div className="section-head"><h2>Keywords</h2><button className="button ghost small"><Plus size={16} /> Add</button></div>
+          <div className="keywords"><span className="badge">mountains</span><span className="badge">morning</span><span className="badge">mist</span></div>
+        </section>
+        <section>
+          <div className="section-head"><h2>Rating</h2><span className="stars">★★★★★</span></div>
+        </section>
       </aside>
-    </main>
+    </div>
   )
 }
 

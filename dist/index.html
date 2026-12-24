@@ -1,31 +1,19 @@
-<<<<<<< HEAD
 <!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#121514" />
     <title>Sharply Photo Editor</title>
-    <script type="module" crossorigin src="/assets/index-CQTIRZpT.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-Byo4T1v9.css">
+    <script>
+      // Pick the theme before anything is drawn, so the window never flashes the wrong one.
+      const saved = localStorage.getItem('sharply-theme')
+      const dark = saved ? saved === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches
+      document.documentElement.className = dark ? 'dark' : 'light'
+    </script>
+    <script type="module" crossorigin src="/assets/index-C9dbuEq4.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-c5CG8j3N.css">
   </head>
   <body>
     <div id="root"></div>
-
   </body>
-=======
-<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#121514" />
-    <title>Sharply Photo Editor</title>
-    <script type="module" crossorigin src="/assets/index-BUGjiM92.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-DyB-GGGE.css">
-  </head>
-  <body>
-    <div id="root"></div>
-  </body>
->>>>>>> 3d3a2f00b42950fb64e5832c06e4e887ccd5f186
 </html>

@@ -15,6 +15,9 @@
         "title": "Sharply Photo Editor",
         "width": 1440,
         "height": 900,
+        "minWidth": 1100,
+        "minHeight": 680,
+        "dragDropEnabled": false,
         "resizable": true,
         "fullscreen": false
       }
