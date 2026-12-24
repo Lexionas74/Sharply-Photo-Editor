@@ -1,5 +1,10 @@
 use image::{codecs::png::PngEncoder, imageops::FilterType, ColorType, ImageEncoder};
-use rawler::{decoders::RawDecodeParams, rawimage::RawImageData, rawsource::RawSource};
+use rawler::{
+  decoders::RawDecodeParams,
+  imgop::{Point, Rect},
+  rawimage::{RawImage, RawImageData},
+  rawsource::RawSource,
+};
 use serde::Serialize;
 
 const PREVIEW_EDGE: usize = 2400;
@@ -172,6 +177,19 @@ fn decode_embedded_preview(source: &RawSource, requested_profile: Option<String>
   Ok(RawDecodeResult { png: base64_encode(&png), camera_make: camera_make.to_string(), camera_model: camera_model.to_string(), profile: format!("{} (embedded preview)", profile.name) })
 }
 
+/// The part of the sensor readout that was exposed to light. Many sensors
+/// (Canon's, for example) also record a masked border used for black
+/// level calibration, which would otherwise render as a black strip.
+///
+/// This is deliberately the active area rather than rawler's `crop_area`: that
+/// one is the manufacturer's nominal framing and trims real image as well.
+fn visible_area(raw: &RawImage) -> Rect {
+  raw
+    .active_area
+    .filter(|area| !area.is_empty() && area.x() + area.width() <= raw.width && area.y() + area.height() <= raw.height)
+    .unwrap_or_else(|| Rect::new(Point::zero(), raw.dim()))
+}
+
 #[tauri::command]
 fn decode_raw(bytes: Vec<u8>, profile: Option<String>) -> Result<RawDecodeResult, String> {
   let source = RawSource::new_from_slice(&bytes);
@@ -188,8 +206,12 @@ fn decode_raw(bytes: Vec<u8>, profile: Option<String>) -> Result<RawDecodeResult
     RawImageData::Integer(values) => values,
     RawImageData::Float(_) => return Err("Floating-point RAW previews are not supported yet".to_string()),
   };
-  let width = raw.width;
-  let height = raw.height;
+  let area = visible_area(&raw);
+  let (width, height) = (area.width(), area.height());
+  // Pixels are addressed by their position on the full sensor, because that is
+  // what both the pixel buffer and the Bayer pattern are laid out against.
+  let (left, top) = (area.x(), area.y());
+  let (right, bottom) = (left + width, top + height);
   let scale = (PREVIEW_EDGE as f32 / width.max(height) as f32).min(1.0);
   let output_width = ((width as f32 * scale).round() as usize).max(1);
   let output_height = ((height as f32 * scale).round() as usize).max(1);
@@ -212,8 +234,8 @@ fn decode_raw(bytes: Vec<u8>, profile: Option<String>) -> Result<RawDecodeResult
     for output_x in 0..output_width {
       // Sample at pixel centres.  A single 3x3 neighbourhood builds all four
       // Bayer planes at once, rather than scanning the mosaic once per colour.
-      let y = (((output_y as f32 + 0.5) / scale) - 0.5).round().clamp(0.0, (height - 1) as f32) as usize;
-      let x = (((output_x as f32 + 0.5) / scale) - 0.5).round().clamp(0.0, (width - 1) as f32) as usize;
+      let y = (((output_y as f32 + 0.5) / scale) - 0.5).round().clamp(0.0, (height - 1) as f32) as usize + top;
+      let x = (((output_x as f32 + 0.5) / scale) - 0.5).round().clamp(0.0, (width - 1) as f32) as usize + left;
       let output = output_y * output_width + output_x;
       let mut sums = [0.0_f32; 4];
       let mut counts = [0_u32; 4];
@@ -221,14 +243,14 @@ fn decode_raw(bytes: Vec<u8>, profile: Option<String>) -> Result<RawDecodeResult
         for dx in -1..=1 {
           let sample_y = y as isize + dy;
           let sample_x = x as isize + dx;
-          if sample_y < 0 || sample_x < 0 || sample_y >= height as isize || sample_x >= width as isize { continue; }
+          if sample_y < top as isize || sample_x < left as isize || sample_y >= bottom as isize || sample_x >= right as isize { continue; }
           let sample_y = sample_y as usize;
           let sample_x = sample_x as usize;
           let plane = raw.camera.cfa.color_at(sample_y, sample_x);
           if plane > 3 { continue; }
           let black = black_levels[plane];
           let white = white_levels[plane].max(black + 1.0);
-          let value = pixels[sample_y * width + sample_x] as f32;
+          let value = pixels[sample_y * raw.width + sample_x] as f32;
           sums[plane] += ((value - black) / (white - black)).clamp(0.0, 1.0);
           counts[plane] += 1;
         }
@@ -400,5 +422,47 @@ mod tests {
       let rendered = image::load_from_memory(&png).expect("preview PNG should be readable").to_rgb8();
       assert!(rendered.pixels().any(|pixel| pixel.0.iter().any(|value| *value > 8)), "preview should not be black");
     }
+  }
+
+  fn render_preview(fixture: &[u8]) -> image::RgbImage {
+    let result = decode_raw(fixture.to_vec(), None).expect("Camera fixture should decode");
+    image::load_from_memory(&base64_decode(&result.png)).expect("preview PNG should be readable").to_rgb8()
+  }
+
+  #[test]
+  fn canon_preview_excludes_masked_sensor_border() {
+    // The masked border renders at a brightness of 1-9 and the edges of these
+    // photos at over 100, so this separates the two with plenty of margin.
+    const BLACK: u32 = 40;
+    let fixtures: &[(&str, &[u8])] = &[
+      ("1.CR3", include_bytes!("../../RAW IMAGES/canon/1.CR3")),
+      ("2.CR3", include_bytes!("../../RAW IMAGES/canon/2.CR3")),
+      ("3.CR3", include_bytes!("../../RAW IMAGES/canon/3.CR3")),
+    ];
+    for (name, fixture) in fixtures {
+      let preview = render_preview(fixture);
+      let (width, height) = preview.dimensions();
+      let brightness = |x: u32, y: u32| u32::from(*preview.get_pixel(x, y).0.iter().max().unwrap());
+      let column = |x: u32| (0..height).map(|y| brightness(x, y)).sum::<u32>() / height;
+      let row = |y: u32| (0..width).map(|x| brightness(x, y)).sum::<u32>() / width;
+      for inset in 0..4 {
+        for (edge, mean) in [
+          ("left", column(inset)),
+          ("right", column(width - 1 - inset)),
+          ("top", row(inset)),
+          ("bottom", row(height - 1 - inset)),
+        ] {
+          assert!(mean > BLACK, "{name}: {edge} edge is black {inset}px in (mean brightness {mean})");
+        }
+      }
+      // The R50's active area is 6022x4014, so only the border may be removed.
+      assert_eq!((width, height), (2400, 1600), "{name}: unexpected framing");
+    }
+  }
+
+  #[test]
+  fn nikon_and_sony_previews_keep_their_framing() {
+    assert_eq!(render_preview(include_bytes!("../../RAW IMAGES/nikon/DSC_1683.NEF")).dimensions(), (2400, 1600));
+    assert_eq!(render_preview(include_bytes!("../../RAW IMAGES/sony/ANT00569.ARW")).dimensions(), (1616, 1080));
   }
 }
