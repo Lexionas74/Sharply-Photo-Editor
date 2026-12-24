@@ -65,7 +65,8 @@ export function useUpdates() {
     // again the next time Sharply opens.
     save({ lastCheck: 0, snoozedUntil: 0, skippedVersion: '' })
     setStatus({ step: 'updating', offer, progress: 0 })
-    const onProgress = new Channel<number>((progress) => setStatus({ step: 'updating', offer, progress }))
+    // Progress can arrive after the answer, so it never moves the card back a step.
+    const onProgress = new Channel<number>((progress) => setStatus((current) => current.step === 'updating' ? { ...current, progress } : current))
     try {
       const outcome = await invoke<Outcome>('install_update', { onProgress })
       if (outcome === 'cancelled') setStatus({ step: 'offered', offer })

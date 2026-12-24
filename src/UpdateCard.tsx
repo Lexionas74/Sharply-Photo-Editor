@@ -35,6 +35,9 @@ export function UpdateCard({ updates, hasPhotos }: { updates: Updates; hasPhotos
             <h2>{installing ? 'Installing' : 'Downloading'} Sharply {offer.version}</h2>
             <p>{installing ? 'Your computer may ask for your password. You can keep working.' : 'You can keep working while it downloads.'}</p>
             <progress value={installing ? undefined : status.progress} aria-label="Update progress" />
+            <div className="update-actions">
+              <button className="button outline small" onClick={updates.hideCard}>Hide</button>
+            </div>
           </>
         )
       }
