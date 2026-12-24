@@ -3395,6 +3395,7 @@ dependencies = [
  "image",
  "log",
  "rawler",
+ "rayon",
  "serde",
  "serde_json",
  "tauri",

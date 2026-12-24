@@ -23,7 +23,8 @@ export async function loadImage(src: string): Promise<HTMLImageElement> {
 // Draws the finished picture. Develop's preview and the exported file both come
 // from here, so what is saved is what was on screen. Rotation is in quarter
 // turns. The adjustments run last so that the vignette follows the cropped frame.
-export function renderPhoto(image: HTMLImageElement, { adjustments, rotation, crop }: Look): HTMLCanvasElement {
+// `detailScale` is how many times larger `image` is than the preview.
+export function renderPhoto(image: HTMLImageElement, { adjustments, rotation, crop }: Look, detailScale = 1): HTMLCanvasElement {
   const sideways = rotation % 180 !== 0
   const fullWidth = sideways ? image.naturalHeight : image.naturalWidth
   const fullHeight = sideways ? image.naturalWidth : image.naturalHeight
@@ -44,7 +45,7 @@ export function renderPhoto(image: HTMLImageElement, { adjustments, rotation, cr
 
   if (!isNeutral(adjustments)) {
     const imageData = context.getImageData(0, 0, canvas.width, canvas.height)
-    processImage({ data: imageData.data, width: canvas.width, height: canvas.height }, adjustments)
+    processImage({ data: imageData.data, width: canvas.width, height: canvas.height }, adjustments, detailScale)
     context.putImageData(imageData, 0, 0)
   }
   return canvas

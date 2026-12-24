@@ -115,25 +115,26 @@ export function applyToneAndColor(buffer: PixelBuffer, adjustments: Adjustments)
   const vibranceAmount = (vibrance / 100) * 0.8
   const saturationAmount = 1 + (saturation / 100) * 0.8
 
+  // White balance: a simple multiplicative tilt on the warm/cool and
+  // green/magenta axes, applied before exposure so it behaves like a
+  // scene white-balance shift rather than a display-time color cast.
+  // Exposure, in linear light so each "stop" doubles/halves actual light
+  // rather than the gamma-encoded byte value.
+  // A channel only has 256 possible values, so each result is worked out once
+  // here rather than for every pixel, which took 10 seconds on a 24 MP photo.
+  const exposed = (balance: number) => Float64Array.from({ length: 256 }, (_, value) => (
+    linearToSrgb(srgbToLinear(clamp01((value / 255) * balance)) * exposureFactor)
+  ))
+  const exposedR = exposed(rTemp)
+  const exposedG = exposed(gTint)
+  const exposedB = exposed(bTemp)
+
   const pixelCount = width * height
   for (let i = 0; i < pixelCount; i += 1) {
     const offset = i * 4
-    let r = data[offset] / 255
-    let g = data[offset + 1] / 255
-    let b = data[offset + 2] / 255
-
-    // White balance: a simple multiplicative tilt on the warm/cool and
-    // green/magenta axes, applied before exposure so it behaves like a
-    // scene white-balance shift rather than a display-time color cast.
-    r *= rTemp
-    b *= bTemp
-    g *= gTint
-
-    // Exposure, in linear light so each "stop" doubles/halves actual light
-    // rather than the gamma-encoded byte value.
-    r = linearToSrgb(srgbToLinear(clamp01(r)) * exposureFactor)
-    g = linearToSrgb(srgbToLinear(clamp01(g)) * exposureFactor)
-    b = linearToSrgb(srgbToLinear(clamp01(b)) * exposureFactor)
+    let r = exposedR[data[offset]]
+    let g = exposedG[data[offset + 1]]
+    let b = exposedB[data[offset + 2]]
 
     // Highlights/Shadows: luminance-masked brightness shifts, so — unlike a
     // flat brightness tweak — "Shadows" only lifts dark tones and leaves
@@ -206,21 +207,30 @@ function boxBlur(source: Float32Array, width: number, height: number, radius: nu
     }
   }
 
-  // Vertical pass.
-  for (let x = 0; x < width; x += 1) {
-    let sum = 0
-    for (let y = -radius; y <= radius; y += 1) {
-      const clampedY = Math.min(height - 1, Math.max(0, y))
-      sum += temp[clampedY * width + x]
-    }
-    for (let y = 0; y < height; y += 1) {
-      output[y * width + x] = sum / windowSize
-      const addY = Math.min(height - 1, y + radius + 1)
-      const subY = Math.max(0, y - radius)
-      sum += temp[addY * width + x] - temp[subY * width + x]
+  // Vertical pass, a row at a time with a running sum per column: reading
+  // straight down each column instead takes nearly twice as long on a big photo.
+  const sums = new Float64Array(width)
+  for (let y = -radius; y <= radius; y += 1) {
+    const row = Math.min(height - 1, Math.max(0, y)) * width
+    for (let x = 0; x < width; x += 1) sums[x] += temp[row + x]
+  }
+  for (let y = 0; y < height; y += 1) {
+    const row = y * width
+    const addRow = Math.min(height - 1, y + radius + 1) * width
+    const subRow = Math.max(0, y - radius) * width
+    for (let x = 0; x < width; x += 1) {
+      output[row + x] = sums[x] / windowSize
+      sums[x] += temp[addRow + x] - temp[subRow + x]
     }
   }
   return output
+}
+
+// Fine detail is measured in preview pixels. A full-size export has several
+// pixels for each of those, so the blur has to cover as many more of them for
+// the slider to look the same in the file as it did on screen.
+function detailRadius(previewRadius: number, detailScale: number): number {
+  return Math.round(((previewRadius * 2 + 1) * detailScale - 1) / 2)
 }
 
 // Shared "local contrast" building block behind Texture, Clarity, and
@@ -287,20 +297,20 @@ function applyDehaze(buffer: PixelBuffer, dehaze: number): void {
 // Standard unsharp masking: subtract a blurred copy from the original and
 // add the (scaled) difference back on top, which is what real sharpening
 // tools do — not a CSS contrast bump.
-function applySharpening(buffer: PixelBuffer, sharpening: number): void {
+function applySharpening(buffer: PixelBuffer, sharpening: number, detailScale: number): void {
   if (sharpening <= 0) return
-  applyLocalContrast(buffer, 1, (sharpening / 100) * 0.8)
+  applyLocalContrast(buffer, detailRadius(1, detailScale), (sharpening / 100) * 0.8)
 }
 
 // Noise reduction as a blend toward a blurred copy of the image — a real
 // (if simple) smoothing operation, rather than the old CSS `blur()`, which
 // blurred the whole displayed image uniformly with no "amount" control
 // beyond that one radius.
-function applyNoiseReduction(buffer: PixelBuffer, noiseReduction: number): void {
+function applyNoiseReduction(buffer: PixelBuffer, noiseReduction: number, detailScale: number): void {
   if (noiseReduction <= 0) return
   const { data, width, height } = buffer
   const pixelCount = width * height
-  const radius = 1 + Math.round((noiseReduction / 100) * 3)
+  const radius = detailRadius(1 + Math.round((noiseReduction / 100) * 3), detailScale)
   const mix = (noiseReduction / 100) * 0.6
   for (let channel = 0; channel < 3; channel += 1) {
     const plane = new Float32Array(pixelCount)
@@ -339,18 +349,20 @@ function applyVignette(buffer: PixelBuffer, vignette: number): void {
 // then presence/local contrast, then detail, then effects). Passes whose
 // slider is at its neutral value are skipped entirely rather than run with
 // a zero amount, so leaving most sliders untouched costs nothing extra.
-export function processImage(buffer: PixelBuffer, adjustments: Adjustments): void {
+// `detailScale` is how many times larger the buffer is than the preview the
+// sliders were set on.
+export function processImage(buffer: PixelBuffer, adjustments: Adjustments, detailScale = 1): void {
   if (isNeutral(adjustments)) return
   applyToneAndColor(buffer, adjustments)
   if (adjustments.texture !== 0) {
-    applyLocalContrast(buffer, 2, (adjustments.texture / 100) * 0.5)
+    applyLocalContrast(buffer, detailRadius(2, detailScale), (adjustments.texture / 100) * 0.5)
   }
   if (adjustments.clarity !== 0) {
     const radius = Math.max(4, Math.round(Math.min(buffer.width, buffer.height) * 0.012))
     applyLocalContrast(buffer, radius, (adjustments.clarity / 100) * 0.45)
   }
   applyDehaze(buffer, adjustments.dehaze)
-  applySharpening(buffer, adjustments.sharpening)
-  applyNoiseReduction(buffer, adjustments.noiseReduction)
+  applySharpening(buffer, adjustments.sharpening, detailScale)
+  applyNoiseReduction(buffer, adjustments.noiseReduction, detailScale)
   applyVignette(buffer, adjustments.vignette)
 }

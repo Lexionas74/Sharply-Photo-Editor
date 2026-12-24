@@ -1,8 +1,37 @@
-use image::{codecs::png::PngEncoder, imageops::FilterType, ColorType, ImageEncoder};
-use rawler::{decoders::RawDecodeParams, rawimage::RawImageData, rawsource::RawSource};
+use image::{codecs::png::PngEncoder, imageops::FilterType, DynamicImage, ImageEncoder, ImageFormat, RgbImage};
+use rawler::{
+  decoders::RawDecodeParams,
+  formats::tiff::{reader::TiffReader, GenericTiffReader},
+  imgop::{
+    sensor::{bayer::ppg::PPGDemosaic, Demosaic},
+    Point, Rect,
+  },
+  pixarray::PixF32,
+  rawimage::{RawImageData, RawPhotometricInterpretation},
+  rawsource::RawSource,
+  tags::ExifTag,
+  RawImage,
+};
+use rayon::prelude::*;
 use serde::Serialize;
+use tauri::ipc::{InvokeBody, Request, Response};
 
 const PREVIEW_EDGE: usize = 2400;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Size {
+  // Quick to make and to edit; what the app shows.
+  Preview,
+  // Every pixel the camera recorded; what Export saves.
+  Full,
+}
+
+struct Developed {
+  image: RgbImage,
+  camera_make: String,
+  camera_model: String,
+  profile: String,
+}
 
 // Tauri's IPC serializes command return values as JSON, and serde has no
 // native binary type — a `Vec<u8>` field serializes as a JSON array of
@@ -150,49 +179,71 @@ fn tone_curve(value: f32, k: f32, lo: f32, hi: f32) -> f32 {
   ((sigmoid(value.clamp(-0.2, 1.2)) - lo) / (hi - lo)).clamp(0.0, 1.0)
 }
 
-fn decode_embedded_preview(source: &RawSource, requested_profile: Option<String>, decode_error: impl std::fmt::Display) -> Result<RawDecodeResult, String> {
-  let decoder = rawler::get_decoder(source).map_err(|error| format!("RAW decode failed: {decode_error}; preview lookup failed: {error}"))?;
-  let metadata = decoder.raw_metadata(source, &RawDecodeParams::default()).ok();
-  let preview = decoder
-    .preview_image(source, &RawDecodeParams::default())
-    .map_err(|error| format!("RAW decode failed: {decode_error}; embedded preview failed: {error}"))?
-    .ok_or_else(|| format!("RAW decode failed: {decode_error}; this file has no embedded preview"))?;
-  let scale = (PREVIEW_EDGE as f32 / preview.width().max(preview.height()) as f32).min(1.0);
-  let preview = if scale < 1.0 {
-    preview.resize((preview.width() as f32 * scale).round() as u32, (preview.height() as f32 * scale).round() as u32, FilterType::Triangle)
-  } else { preview };
-  let preview = preview.to_rgb8();
-  let camera_make = metadata.as_ref().map(|data| data.make.as_str()).unwrap_or("Camera");
-  let camera_model = metadata.as_ref().map(|data| data.model.as_str()).unwrap_or("Embedded preview");
-  let profile = camera_profile(requested_profile.as_deref(), camera_make);
-  let mut png = Vec::new();
-  PngEncoder::new(&mut png)
-    .write_image(preview.as_raw(), preview.width(), preview.height(), ColorType::Rgb8.into())
-    .map_err(|error| format!("RAW preview encoding failed: {error}"))?;
-  Ok(RawDecodeResult { png: base64_encode(&png), camera_make: camera_make.to_string(), camera_model: camera_model.to_string(), profile: format!("{} (embedded preview)", profile.name) })
+// The largest JPEG the camera stored in the file. `preview_image` alone is not
+// enough: for Sony it returns a 1616 px picture when a full-size one is there.
+fn largest_embedded_jpeg(source: &RawSource) -> Option<DynamicImage> {
+  let tiff = GenericTiffReader::new_with_buffer(source.buf(), 0, 0, None).ok()?;
+  let mut jpegs: Vec<(u64, u64)> = tiff
+    .find_ifds_with_tag(ExifTag::JPEGInterchangeFormatLength)
+    .into_iter()
+    .filter_map(|ifd| {
+      let offset = ifd.get_entry(ExifTag::JPEGInterchangeFormat)?.force_u64(0);
+      Some((ifd.get_entry(ExifTag::JPEGInterchangeFormatLength)?.force_u64(0), offset))
+    })
+    .collect();
+  jpegs.sort_unstable();
+  jpegs.into_iter().rev().find_map(|(length, offset)| {
+    image::load_from_memory_with_format(source.subview(offset, length).ok()?, ImageFormat::Jpeg).ok()
+  })
 }
 
-#[tauri::command]
-fn decode_raw(bytes: Vec<u8>, profile: Option<String>) -> Result<RawDecodeResult, String> {
-  let source = RawSource::new_from_slice(&bytes);
+fn develop_embedded_preview(source: &RawSource, requested_profile: Option<&str>, size: Size, decode_error: impl std::fmt::Display) -> Result<Developed, String> {
+  let decoder = rawler::get_decoder(source).map_err(|error| format!("RAW decode failed: {decode_error}; preview lookup failed: {error}"))?;
+  let metadata = decoder.raw_metadata(source, &RawDecodeParams::default()).ok();
+  let embedded = match largest_embedded_jpeg(source) {
+    Some(embedded) => embedded,
+    None => decoder
+      .preview_image(source, &RawDecodeParams::default())
+      .map_err(|error| format!("RAW decode failed: {decode_error}; embedded preview failed: {error}"))?
+      .ok_or_else(|| format!("RAW decode failed: {decode_error}; this file has no embedded preview"))?,
+  };
+  let scale = PREVIEW_EDGE as f32 / embedded.width().max(embedded.height()) as f32;
+  let embedded = if size == Size::Preview && scale < 1.0 {
+    embedded.resize((embedded.width() as f32 * scale).round() as u32, (embedded.height() as f32 * scale).round() as u32, FilterType::Triangle)
+  } else { embedded };
+  let camera_make = metadata.as_ref().map(|data| data.make.as_str()).unwrap_or("Camera");
+  let camera_model = metadata.as_ref().map(|data| data.model.as_str()).unwrap_or("Embedded preview");
+  Ok(Developed {
+    image: embedded.into_rgb8(),
+    camera_make: camera_make.to_string(),
+    camera_model: camera_model.to_string(),
+    profile: format!("{} (embedded preview)", camera_profile(requested_profile, camera_make).name),
+  })
+}
+
+fn develop(bytes: &[u8], requested_profile: Option<&str>, size: Size) -> Result<Developed, String> {
+  let source = RawSource::new_from_slice(bytes);
   let raw = match rawler::decode(&source, &RawDecodeParams::default()) {
     Ok(raw) => raw,
-    Err(error) => return decode_embedded_preview(&source, profile, error),
+    Err(error) => return develop_embedded_preview(&source, requested_profile, size, error),
   };
-
   if raw.cpp != 1 {
-    return decode_embedded_preview(&source, profile, "this RAW layout is not a Bayer mosaic");
+    return develop_embedded_preview(&source, requested_profile, size, "this RAW layout is not a Bayer mosaic");
   }
+  let profile = camera_profile(requested_profile, &raw.clean_make);
+  let image = develop_mosaic(&raw, profile, size)?;
+  Ok(Developed { image, camera_make: raw.clean_make, camera_model: raw.clean_model, profile: profile.name.to_string() })
+}
 
+fn develop_mosaic(raw: &RawImage, profile: CameraProfile, size: Size) -> Result<RgbImage, String> {
   let pixels = match &raw.data {
     RawImageData::Integer(values) => values,
     RawImageData::Float(_) => return Err("Floating-point RAW previews are not supported yet".to_string()),
   };
-  let width = raw.width;
-  let height = raw.height;
-  let scale = (PREVIEW_EDGE as f32 / width.max(height) as f32).min(1.0);
-  let output_width = ((width as f32 * scale).round() as usize).max(1);
-  let output_height = ((height as f32 * scale).round() as usize).max(1);
+  // The sensor is a little larger than the photo: masked pixels around the edge
+  // measure black. Only the area the camera calls the picture is developed.
+  let area = raw.crop_area.or(raw.active_area).unwrap_or_else(|| Rect::new(Point::zero(), raw.dim()));
+  let cfa = &raw.camera.cfa;
   let white_levels = raw.whitelevel.as_bayer_array();
   let black_levels = raw.blacklevel.as_bayer_array();
   let wb = raw.wb_coeffs;
@@ -201,90 +252,114 @@ fn decode_raw(bytes: Vec<u8>, profile: Option<String>) -> Result<RawDecodeResult
     if wb[0].is_finite() && wb[0] > 0.0 { wb[0] / green_wb } else { 1.0 },
     1.0,
     if wb[2].is_finite() && wb[2] > 0.0 { wb[2] / green_wb } else { 1.0 },
-    1.0,
   ];
-  let profile = camera_profile(profile.as_deref(), &raw.clean_make);
+  // One sensor reading, scaled to 0-1 and white balanced. Bayer CFA uses R=0,
+  // G=1 and B=2; any other colour is skipped.
+  let reading = |x: usize, y: usize| -> Option<(usize, f32)> {
+    let plane = cfa.color_at(y, x);
+    if plane > 2 { return None; }
+    let black = black_levels[plane];
+    let white = white_levels[plane].max(black + 1.0);
+    let value = pixels[y * raw.width + x] as f32;
+    Some((plane, ((value - black) / (white - black)).clamp(0.0, 1.0) * white_balance[plane]))
+  };
   let camera_to_xyz = raw.cam_to_xyz_normalized();
-  let mut linear_rgb = vec![[0.0_f32; 3]; output_width * output_height];
-  let mut linear_peak = 0.0_f32;
+  let to_linear_srgb = |camera_rgb: [f32; 3]| -> [f32; 3] {
+    // The fourth component expected by four-channel camera matrices is the
+    // second green sample, not CFA 3 (which denotes cyan in this decoder).
+    // Feeding cyan/zero here was the source of the magenta cast.
+    let camera = [camera_rgb[0], camera_rgb[1], camera_rgb[2], camera_rgb[1]];
+    let xyz: [f32; 3] = std::array::from_fn(|row| (0..4).map(|column| camera_to_xyz[row][column] * camera[column]).sum());
+    // rawler's camera-to-XYZ matrix follows the DNG ColorMatrix convention,
+    // whose PCS is CIE XYZ referenced to a D50 white point (same convention
+    // ICC profiles use) — not D65. The previous matrix here was the plain
+    // XYZ(D65)->sRGB matrix, so every colour was going through an implicit,
+    // un-adapted D50->D65 shift with no compensation: a Bradford-adapted
+    // D50->sRGB matrix is needed instead, otherwise everything reads muted
+    // and slightly off compared to a converter (like Lightroom) that
+    // handles the white point correctly.
+    let matrix_srgb = [
+      3.1338561 * xyz[0] - 1.6168667 * xyz[1] - 0.4906146 * xyz[2],
+      -0.9787684 * xyz[0] + 1.9161415 * xyz[1] + 0.0334540 * xyz[2],
+      0.0719453 * xyz[0] - 0.2289914 * xyz[1] + 1.4052427 * xyz[2],
+    ];
+    // Some camera entries provide an incomplete colour matrix.  Do not let
+    // that turn a usable RAW into a black preview: retain the as-shot,
+    // white-balanced sensor RGB until a valid camera transform is available.
+    let matrix_peak = matrix_srgb.iter().copied().fold(0.0_f32, f32::max);
+    let matrix_sum = matrix_srgb.iter().copied().filter(|value| value.is_finite() && *value > 0.0).sum::<f32>();
+    let srgb = if matrix_peak.is_finite() && matrix_peak > 0.02 && matrix_sum > 0.01 { matrix_srgb } else { camera_rgb };
+    std::array::from_fn(|channel| (srgb[channel] * profile.rgb_balance[channel]).max(0.0))
+  };
 
-  for output_y in 0..output_height {
-    for output_x in 0..output_width {
-      // Sample at pixel centres.  A single 3x3 neighbourhood builds all four
-      // Bayer planes at once, rather than scanning the mosaic once per colour.
-      let y = (((output_y as f32 + 0.5) / scale) - 0.5).round().clamp(0.0, (height - 1) as f32) as usize;
-      let x = (((output_x as f32 + 0.5) / scale) - 0.5).round().clamp(0.0, (width - 1) as f32) as usize;
-      let output = output_y * output_width + output_x;
-      let mut sums = [0.0_f32; 4];
-      let mut counts = [0_u32; 4];
-      for dy in -1..=1 {
-        for dx in -1..=1 {
-          let sample_y = y as isize + dy;
-          let sample_x = x as isize + dx;
-          if sample_y < 0 || sample_x < 0 || sample_y >= height as isize || sample_x >= width as isize { continue; }
-          let sample_y = sample_y as usize;
-          let sample_x = sample_x as usize;
-          let plane = raw.camera.cfa.color_at(sample_y, sample_x);
-          if plane > 3 { continue; }
-          let black = black_levels[plane];
-          let white = white_levels[plane].max(black + 1.0);
-          let value = pixels[sample_y * width + sample_x] as f32;
-          sums[plane] += ((value - black) / (white - black)).clamp(0.0, 1.0);
-          counts[plane] += 1;
+  // Averages the 3x3 readings around evenly spaced points. A single
+  // neighbourhood builds all the Bayer planes at once, rather than scanning the
+  // mosaic once per colour.
+  let sampled = |scale: f32| -> (usize, Vec<[f32; 3]>) {
+    let output_width = ((area.width() as f32 * scale).round() as usize).max(1);
+    let output_height = ((area.height() as f32 * scale).round() as usize).max(1);
+    // Sample at pixel centres.
+    let centre = |output: usize, start: usize, length: usize| start + (((output as f32 + 0.5) / scale) - 0.5).round().clamp(0.0, (length - 1) as f32) as usize;
+    let linear = (0..output_width * output_height)
+      .into_par_iter()
+      .map(|index| {
+        let x = centre(index % output_width, area.x(), area.width());
+        let y = centre(index / output_width, area.y(), area.height());
+        let mut sums = [0.0_f32; 3];
+        let mut counts = [0_u32; 3];
+        for sample_y in y.saturating_sub(1).max(area.y())..(y + 2).min(area.y() + area.height()) {
+          for sample_x in x.saturating_sub(1).max(area.x())..(x + 2).min(area.x() + area.width()) {
+            if let Some((plane, value)) = reading(sample_x, sample_y) {
+              sums[plane] += value;
+              counts[plane] += 1;
+            }
+          }
         }
-      }
-      let mut camera_rgb = [0.0_f32; 4];
-      // Bayer CFA uses R=0, G=1 and B=2.  The fourth component expected by
-      // four-channel camera matrices is the second green sample, not CFA 3
-      // (which denotes cyan in this decoder).  Feeding cyan/zero here was the
-      // source of the magenta cast.
-      for plane in 0..3 {
-        camera_rgb[plane] = if counts[plane] == 0 { 0.0 } else { sums[plane] / counts[plane] as f32 } * white_balance[plane];
-      }
-      camera_rgb[3] = camera_rgb[1];
+        to_linear_srgb(std::array::from_fn(|plane| if counts[plane] == 0 { 0.0 } else { sums[plane] / counts[plane] as f32 }))
+      })
+      .collect();
+    (output_width, linear)
+  };
 
-      let xyz = [
-        camera_to_xyz[0][0] * camera_rgb[0] + camera_to_xyz[0][1] * camera_rgb[1] + camera_to_xyz[0][2] * camera_rgb[2] + camera_to_xyz[0][3] * camera_rgb[3],
-        camera_to_xyz[1][0] * camera_rgb[0] + camera_to_xyz[1][1] * camera_rgb[1] + camera_to_xyz[1][2] * camera_rgb[2] + camera_to_xyz[1][3] * camera_rgb[3],
-        camera_to_xyz[2][0] * camera_rgb[0] + camera_to_xyz[2][1] * camera_rgb[1] + camera_to_xyz[2][2] * camera_rgb[2] + camera_to_xyz[2][3] * camera_rgb[3],
-      ];
-      // rawler's camera-to-XYZ matrix follows the DNG ColorMatrix convention,
-      // whose PCS is CIE XYZ referenced to a D50 white point (same convention
-      // ICC profiles use) — not D65. The previous matrix here was the plain
-      // XYZ(D65)->sRGB matrix, so every colour was going through an implicit,
-      // un-adapted D50->D65 shift with no compensation: a Bradford-adapted
-      // D50->sRGB matrix is needed instead, otherwise everything reads muted
-      // and slightly off compared to a converter (like Lightroom) that
-      // handles the white point correctly.
-      let matrix_srgb = [
-        3.1338561 * xyz[0] - 1.6168667 * xyz[1] - 0.4906146 * xyz[2],
-        -0.9787684 * xyz[0] + 1.9161415 * xyz[1] + 0.0334540 * xyz[2],
-        0.0719453 * xyz[0] - 0.2289914 * xyz[1] + 1.4052427 * xyz[2],
-      ];
-      // Some camera entries provide an incomplete colour matrix.  Do not let
-      // that turn a usable RAW into a black preview: retain the as-shot,
-      // white-balanced sensor RGB until a valid camera transform is available.
-      let matrix_peak = matrix_srgb.iter().copied().fold(0.0_f32, f32::max);
-      let matrix_sum = matrix_srgb.iter().copied().filter(|value| value.is_finite() && *value > 0.0).sum::<f32>();
-      let srgb = if matrix_peak.is_finite() && matrix_peak > 0.02 && matrix_sum > 0.01 {
-        matrix_srgb
-      } else {
-        [camera_rgb[0], (camera_rgb[1] + camera_rgb[3]) * 0.5, camera_rgb[2]]
-      };
-      let clean = [
-        (srgb[0] * profile.rgb_balance[0]).max(0.0),
-        (srgb[1] * profile.rgb_balance[1]).max(0.0),
-        (srgb[2] * profile.rgb_balance[2]).max(0.0),
-      ];
-      linear_rgb[output] = clean;
-      linear_peak = linear_peak.max(clean[0].max(clean[1]).max(clean[2]));
+  let (preview_width, preview) = sampled((PREVIEW_EDGE as f32 / area.width().max(area.height()) as f32).min(1.0));
+  // Both sizes take their brightness from the preview, so an export is exactly
+  // as bright as the photo on screen.
+  let exposure_gain = exposure_gain(&preview);
+  let (width, linear) = match &raw.photometric {
+    _ if size == Size::Preview => (preview_width, preview),
+    // Averaging would soften a full-size photo, so there each pixel's two
+    // missing colours are worked out from the detail around it instead.
+    RawPhotometricInterpretation::Cfa(config) if cfa.is_rgb() && (cfa.width, cfa.height) == (2, 2) => {
+      let readings = (0..raw.width * raw.height).into_par_iter().map(|index| reading(index % raw.width, index / raw.width).map_or(0.0, |(_, value)| value)).collect();
+      let camera = PPGDemosaic::new().demosaic(&PixF32::new_with(readings, raw.width, raw.height), cfa, &config.colors, area);
+      let linear = camera.into_inner().into_par_iter().map(|rgb| to_linear_srgb(std::array::from_fn(|plane| rgb[plane].clamp(0.0, white_balance[plane])))).collect();
+      (area.width(), linear)
     }
-  }
+    _ => sampled(1.0),
+  };
 
-  // A percentile-derived exposure is stable across small clipped highlights,
-  // unlike the previous single-pixel peak normalisation.
+  let (curve_k, curve_lo, curve_hi) = tone_curve_params(profile.contrast);
+  let mut rgb = vec![0_u8; linear.len() * 3];
+  rgb.par_chunks_exact_mut(3).zip(&linear).for_each(|(output, pixel)| {
+    // Move into gamma-encoded (perceptual) space *before* saturation and
+    // contrast, matching how a raw converter's base curve behaves — see
+    // `tone_curve` for why this is the fix for the flat/dull look.
+    let gamma = pixel.map(|value| linear_to_gamma(value * exposure_gain));
+    let luma = 0.2126 * gamma[0] + 0.7152 * gamma[1] + 0.0722 * gamma[2];
+    for channel in 0..3 {
+      let saturated = luma + (gamma[channel] - luma) * profile.saturation;
+      output[channel] = to_u8(tone_curve(saturated, curve_k, curve_lo, curve_hi));
+    }
+  });
+  let height = linear.len() / width;
+  RgbImage::from_raw(width as u32, height as u32, rgb).ok_or_else(|| "The developed photo has the wrong size".to_string())
+}
+
+// A percentile-derived exposure is stable across small clipped highlights,
+// unlike the previous single-pixel peak normalisation.
+fn exposure_gain(linear_rgb: &[[f32; 3]]) -> f32 {
   let mut histogram = [0_u32; 256];
-  for pixel in &linear_rgb {
+  for pixel in linear_rgb {
     let luminance = (0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]).clamp(0.0, 2.0);
     histogram[((luminance * 127.5).round() as usize).min(255)] += 1;
   }
@@ -295,37 +370,42 @@ fn decode_raw(bytes: Vec<u8>, profile: Option<String>) -> Result<RawDecodeResult
     cumulative += count;
     if cumulative >= target { percentile = (bin as f32 / 127.5).max(0.01); break; }
   }
-  let exposure_gain = (0.88 / percentile).clamp(0.25, 4.0);
-  let (curve_k, curve_lo, curve_hi) = tone_curve_params(profile.contrast);
-  let mut rgb = vec![0_u8; output_width * output_height * 3];
-  for (index, pixel) in linear_rgb.into_iter().enumerate() {
-    // Move into gamma-encoded (perceptual) space *before* saturation and
-    // contrast, matching how a raw converter's base curve behaves — see
-    // `tone_curve` for why this is the fix for the flat/dull look.
-    let gamma = [
-      linear_to_gamma(pixel[0] * exposure_gain),
-      linear_to_gamma(pixel[1] * exposure_gain),
-      linear_to_gamma(pixel[2] * exposure_gain),
-    ];
-    let luma = 0.2126 * gamma[0] + 0.7152 * gamma[1] + 0.0722 * gamma[2];
-    for channel in 0..3 {
-      let saturated = luma + (gamma[channel] - luma) * profile.saturation;
-      let curved = tone_curve(saturated, curve_k, curve_lo, curve_hi);
-      rgb[index * 3 + channel] = to_u8(curved);
-    }
-  }
+  (0.88 / percentile).clamp(0.25, 4.0)
+}
 
+fn encode_png(image: &RgbImage) -> Result<Vec<u8>, String> {
   let mut png = Vec::new();
   PngEncoder::new(&mut png)
-    .write_image(&rgb, output_width as u32, output_height as u32, ColorType::Rgb8.into())
+    .write_image(image.as_raw(), image.width(), image.height(), image::ColorType::Rgb8.into())
     .map_err(|error| format!("RAW preview encoding failed: {error}"))?;
-  Ok(RawDecodeResult { png: base64_encode(&png), camera_make: raw.clean_make, camera_model: raw.clean_model, profile: profile.name.to_string() })
+  Ok(png)
+}
+
+#[tauri::command]
+fn decode_raw(bytes: Vec<u8>, profile: Option<String>) -> Result<RawDecodeResult, String> {
+  let developed = develop(&bytes, profile.as_deref(), Size::Preview)?;
+  let png = base64_encode(&encode_png(&developed.image)?);
+  Ok(RawDecodeResult { png, camera_make: developed.camera_make, camera_model: developed.camera_model, profile: developed.profile })
+}
+
+// Develops a photo again at full size, for exporting. The file arrives as the
+// request body and the PNG goes back as plain bytes, because JSON would be far
+// too slow for this much data. `async` keeps the window responsive meanwhile.
+#[tauri::command(async)]
+fn decode_raw_full_size(request: Request<'_>) -> Result<Response, String> {
+  let bytes = match request.body() {
+    InvokeBody::Raw(bytes) => bytes.clone(),
+    // Tauri falls back to JSON where the webview can't send binary requests.
+    InvokeBody::Json(value) => serde_json::from_value(value.clone()).map_err(|error| format!("The photo could not be read: {error}"))?,
+  };
+  let profile = request.headers().get("profile").and_then(|value| value.to_str().ok());
+  Ok(Response::new(encode_png(&develop(&bytes, profile, Size::Full)?.image)?))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
-    .invoke_handler(tauri::generate_handler![decode_raw])
+    .invoke_handler(tauri::generate_handler![decode_raw, decode_raw_full_size])
     .setup(|app| {
       if cfg!(debug_assertions) {
         app.handle().plugin(
@@ -342,7 +422,8 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-  use super::decode_raw;
+  use super::{decode_raw, develop, Size, PREVIEW_EDGE};
+  use image::imageops::{resize, FilterType};
 
   // Only needed to verify `base64_encode`'s output in tests; the app never
   // needs to decode base64 on the Rust side (the frontend does that).
@@ -399,6 +480,38 @@ mod tests {
       assert!(png.len() > 1024);
       let rendered = image::load_from_memory(&png).expect("preview PNG should be readable").to_rgb8();
       assert!(rendered.pixels().any(|pixel| pixel.0.iter().any(|value| *value > 8)), "preview should not be black");
+    }
+  }
+
+  #[test]
+  fn full_size_matches_the_camera_and_the_preview() {
+    let fixtures: &[(&str, &[u8], (u32, u32))] = &[
+      ("Canon 1", include_bytes!("../../RAW IMAGES/canon/1.CR3"), (6000, 4000)),
+      ("Canon 2", include_bytes!("../../RAW IMAGES/canon/2.CR3"), (6000, 4000)),
+      ("Canon 3", include_bytes!("../../RAW IMAGES/canon/3.CR3"), (6000, 4000)),
+      ("Nikon", include_bytes!("../../RAW IMAGES/nikon/DSC_1683.NEF"), (6048, 4032)),
+      ("Sony", include_bytes!("../../RAW IMAGES/sony/ANT00569.ARW"), (4320, 2880)),
+    ];
+    for (name, fixture, camera_size) in fixtures {
+      let preview = develop(fixture, None, Size::Preview).expect("preview should develop").image;
+      let full = develop(fixture, None, Size::Full).expect("full size should develop").image;
+      assert_eq!(full.dimensions(), *camera_size, "{name}: full size");
+      assert_eq!(preview.dimensions(), (PREVIEW_EDGE as u32, 1600), "{name}: preview size");
+
+      // Same picture, same brightness and colour, compared block by block.
+      let (small, small_full) = (resize(&preview, 60, 40, FilterType::Triangle), resize(&full, 60, 40, FilterType::Triangle));
+      let worst = small.iter().zip(small_full.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+      assert!(worst <= 6, "{name}: preview and full size differ by {worst}/255");
+
+      // No strip of masked sensor pixels along any edge.
+      let (width, height) = preview.dimensions();
+      let average = |x: std::ops::Range<u32>, y: std::ops::Range<u32>| {
+        let count = (x.len() * y.len() * 3) as u32;
+        y.flat_map(|y| x.clone().map(move |x| (x, y))).flat_map(|(x, y)| preview.get_pixel(x, y).0).map(u32::from).sum::<u32>() / count
+      };
+      for (edge, x, y) in [("left", 0..4, 0..height), ("right", width - 4..width, 0..height), ("top", 0..width, 0..4), ("bottom", 0..width, height - 4..height)] {
+        assert!(average(x, y) > 12, "{name}: black strip on the {edge}");
+      }
     }
   }
 }

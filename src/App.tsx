@@ -22,6 +22,18 @@ function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
   return bytes
 }
 
+// RAW photos are shown at preview size, so exporting one develops the file
+// again with every pixel the camera recorded.
+async function loadFullSize(rawBytes: Uint8Array, profile: CameraProfileKey): Promise<HTMLImageElement> {
+  const png = await invoke<ArrayBuffer>('decode_raw_full_size', rawBytes, { headers: { profile } })
+  const src = URL.createObjectURL(new Blob([new Uint8Array(png)], { type: 'image/png' }))
+  try {
+    return await loadImage(src)
+  } finally {
+    URL.revokeObjectURL(src)
+  }
+}
+
 // Renders the photo with its edits (see renderPhoto.ts) and returns a data URL
 // of the result, or the original `src` when there is nothing to render.
 // Recomputes are debounced to one per animation frame, so a fast slider drag
@@ -70,6 +82,8 @@ function App() {
   const [importError, setImportError] = useState('')
   const [importStatus, setImportStatus] = useState('')
   const [importNote, setImportNote] = useState('')
+  const [isExporting, setIsExporting] = useState(false)
+  const [exportError, setExportError] = useState('')
   const fileInputRef = useRef<HTMLInputElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const photoUrls = useRef<string[]>([])
@@ -212,11 +226,22 @@ function App() {
 
   const exportPhoto = async () => {
     if (!selectedPhoto) return
-    const canvas = renderPhoto(await loadImage(selectedPhoto.src), edits)
-    const link = document.createElement('a')
-    link.download = `${selectedPhoto.title}-sharply.jpg`
-    link.href = canvas.toDataURL('image/jpeg', 0.92)
-    link.click()
+    const { title, src, rawBytes } = selectedPhoto
+    setExportError('')
+    setIsExporting(true)
+    try {
+      const preview = await loadImage(src)
+      const image = rawBytes ? await loadFullSize(rawBytes, edits.profile) : preview
+      const canvas = renderPhoto(image, edits, image.naturalWidth / preview.naturalWidth)
+      const link = document.createElement('a')
+      link.download = `${title}-sharply.jpg`
+      link.href = canvas.toDataURL('image/jpeg', 0.92)
+      link.click()
+    } catch (error) {
+      setExportError(`${title}: ${String(error)}`)
+    } finally {
+      setIsExporting(false)
+    }
   }
 
   const openFilePicker = () => fileInputRef.current?.click()
@@ -237,11 +262,12 @@ function App() {
     </>
   )
 
-  const importMessages = (
+  const messages = (
     <>
       {importStatus && <div className="notice" role="status">{importStatus}</div>}
       {importNote && <div className="notice" role="status">{importNote}</div>}
       {importError && <div className="notice error" role="alert">Could not import RAW file. {importError}</div>}
+      {exportError && <div className="notice error" role="alert">Could not export photo. {exportError}</div>}
     </>
   )
 
@@ -271,7 +297,7 @@ function App() {
               </div>
             </div>
           </div>
-          {importMessages}
+          {messages}
           <div className="canvas">
             <img style={{ transform: `scale(${zoom})` }} src={renderedSrc} alt={selectedPhoto.title} />
           </div>
@@ -289,7 +315,7 @@ function App() {
           <div className="panel-head">
             <span className="field-label">Controls</span>
             <button className="button outline small" onClick={() => library.resetEdits(selectedPhoto)}><RotateCcw size={16} /> Reset</button>
-            <button className="button primary small" onClick={() => void exportPhoto()}><Download size={16} /> Export</button>
+            <button className="button primary small" disabled={isExporting} onClick={() => void exportPhoto()}><Download size={16} /> {isExporting ? 'Exporting...' : 'Export'}</button>
           </div>
           <section>
             <h2>Tone</h2>
@@ -355,7 +381,7 @@ function App() {
         {header}
         <main className="empty-library" {...dropTarget}>
           <h1>Import your photos</h1>
-          {importMessages}
+          {messages}
           <div className={`dropzone ${isDragging ? 'dragging' : ''}`}>
             <span className="dropzone-icon"><Upload size={24} /></span>
             <h2>Drop photos here</h2>
@@ -368,7 +394,7 @@ function App() {
     )
   }
 
-  return <LibraryView library={library} header={header} messages={importMessages} isDragging={isDragging} dropTarget={dropTarget} onDevelop={() => setView('edit')} onExport={() => void exportPhoto()} />
+  return <LibraryView library={library} header={header} messages={messages} isDragging={isDragging} dropTarget={dropTarget} onDevelop={() => setView('edit')} isExporting={isExporting} onExport={() => void exportPhoto()} />
 }
 
 export default App

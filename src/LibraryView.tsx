@@ -11,6 +11,7 @@ type LibraryViewProps = {
   isDragging: boolean
   dropTarget: { onDragOver: DragEventHandler<HTMLElement>; onDragLeave: () => void; onDrop: DragEventHandler<HTMLElement> }
   onDevelop: () => void
+  isExporting: boolean
   onExport: () => void
 }
 
@@ -27,7 +28,7 @@ function MarkIcons({ marks, edited }: { marks: Marks; edited: boolean }) {
   )
 }
 
-export function LibraryView({ library, header, messages, isDragging, dropTarget, onDevelop, onExport }: LibraryViewProps) {
+export function LibraryView({ library, header, messages, isDragging, dropTarget, onDevelop, isExporting, onExport }: LibraryViewProps) {
   const [layout, setLayout] = useState<'grid' | 'list'>('grid')
   const [panelOpen, setPanelOpen] = useState(true)
   const [helpOpen, setHelpOpen] = useState(false)
@@ -99,7 +100,7 @@ export function LibraryView({ library, header, messages, isDragging, dropTarget,
               }}><Trash2 size={16} /> {confirmingDelete ? 'Click again to delete' : 'Delete collection'}</button>
             )}
             <button className="button outline" disabled={!selected} onClick={() => { setPanelOpen(true); setAddingKeyword(true) }}><Tag size={16} /> Add tags</button>
-            <button className="button primary" disabled={!selected} onClick={onExport}><Download size={16} /> Export</button>
+            <button className="button primary" disabled={!selected || isExporting} onClick={onExport}><Download size={16} /> {isExporting ? 'Exporting...' : 'Export'}</button>
             {!panelOpen && <button className="button outline panel-toggle" title="Show details" onClick={() => setPanelOpen(true)}><PanelRight size={16} /></button>}
           </div>
         </div>
