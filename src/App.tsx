@@ -1,9 +1,10 @@
 import { ChangeEvent, DragEvent, useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { Adjustments, isNeutral, processImage } from './imageAdjustments'
+import { Adjustments, initialAdjustments } from './imageAdjustments'
 import { AdjustmentSlider } from './AdjustmentSlider'
 import { Header } from './Header'
 import { LibraryView } from './LibraryView'
+import { isUnedited, loadImage, Look, renderPhoto } from './renderPhoto'
 import { CameraProfileKey, Edits, Photo, photoKey, useLibrary } from './library'
 import { Check, ChevronRight, Download, ImagePlus, Minus, Plus, RotateCcw, RotateCw, Upload } from 'lucide-react'
 
@@ -21,22 +22,21 @@ function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
   return bytes
 }
 
-// Runs the real per-pixel Develop adjustments (see imageAdjustments.ts)
-// against the base decoded image and returns a data URL of the result, or
-// the original `src` unchanged when every slider is at its neutral value
-// (skipping the canvas round-trip entirely in the common case of only a
-// few sliders being touched). Recomputes are debounced to one per animation
-// frame, so a fast slider drag reprocesses at most once per frame using the
-// latest value rather than queuing up every intermediate one. Until a photo's
-// own result is ready its unedited image is returned, never the last photo's.
-function useProcessedImage(src: string | undefined, adjustments: Adjustments): string | undefined {
-  const [processed, setProcessed] = useState<{ from: string; result: string }>()
+// Renders the photo with its edits (see renderPhoto.ts) and returns a data URL
+// of the result, or the original `src` when there is nothing to render.
+// Recomputes are debounced to one per animation frame, so a fast slider drag
+// reprocesses at most once per frame using the latest value rather than queuing
+// up every intermediate one. Until a photo's own result is ready its unedited
+// image is returned, never the last photo's.
+function useRenderedPhoto(src: string | undefined, { adjustments, rotation, crop }: Look): string | undefined {
+  const [rendered, setRendered] = useState<{ from: string; result: string }>()
   const imageCache = useRef(new Map<string, HTMLImageElement>())
   const frameRef = useRef<number | undefined>(undefined)
 
   useEffect(() => {
-    if (!src || isNeutral(adjustments)) {
-      setProcessed(undefined)
+    const look = { adjustments, rotation, crop }
+    if (!src || isUnedited(look)) {
+      setRendered(undefined)
       return
     }
 
@@ -44,36 +44,19 @@ function useProcessedImage(src: string | undefined, adjustments: Adjustments): s
     if (frameRef.current !== undefined) cancelAnimationFrame(frameRef.current)
     frameRef.current = requestAnimationFrame(() => {
       void (async () => {
-        let image = imageCache.current.get(src)
-        if (!image) {
-          image = new Image()
-          image.src = src
-          await new Promise<void>((resolve, reject) => {
-            image!.onload = () => resolve()
-            image!.onerror = () => reject(new Error('Failed to load image for processing'))
-          })
-          imageCache.current.set(src, image)
-        }
+        const image = imageCache.current.get(src) ?? await loadImage(src)
+        imageCache.current.set(src, image)
         if (cancelled) return
-        const canvas = document.createElement('canvas')
-        canvas.width = image.naturalWidth
-        canvas.height = image.naturalHeight
-        const context = canvas.getContext('2d')
-        if (!context) return
-        context.drawImage(image, 0, 0)
-        const imageData = context.getImageData(0, 0, canvas.width, canvas.height)
-        processImage({ data: imageData.data, width: canvas.width, height: canvas.height }, adjustments)
-        context.putImageData(imageData, 0, 0)
-        if (!cancelled) setProcessed({ from: src, result: canvas.toDataURL('image/png') })
+        setRendered({ from: src, result: renderPhoto(image, look).toDataURL('image/png') })
       })()
     })
 
     return () => {
       cancelled = true
     }
-  }, [src, adjustments])
+  }, [src, adjustments, rotation, crop])
 
-  return processed && processed.from === src ? processed.result : src
+  return rendered && rendered.from === src ? rendered.result : src
 }
 
 function App() {
@@ -93,7 +76,7 @@ function App() {
   const importedKeys = useRef(new Set<string>())
   const batch = useRef(0)
   const { selected: selectedPhoto, visible } = library
-  const { adjustments, rotation, crop, profile: cameraProfile } = library.editsOf(selectedPhoto?.key ?? '')
+  const edits = library.editsOf(selectedPhoto?.key ?? '')
   const canDevelop = selectedPhoto !== undefined
 
   useEffect(() => () => photoUrls.current.forEach((url) => URL.revokeObjectURL(url)), [])
@@ -192,7 +175,7 @@ function App() {
       URL.revokeObjectURL(selectedPhoto.src)
       photoUrls.current = photoUrls.current.filter((url) => url !== selectedPhoto.src)
     } catch (error) {
-      library.edit(selectedPhoto, () => ({ profile: cameraProfile }))
+      library.edit(selectedPhoto, () => ({ profile: edits.profile }))
       setImportError(`Could not apply camera profile: ${String(error)}`)
     } finally {
       setImportStatus('')
@@ -210,7 +193,8 @@ function App() {
     void importFiles(Array.from(event.dataTransfer.files))
   }
 
-  const processedSrc = useProcessedImage(selectedPhoto?.src, adjustments)
+  // "Before" keeps the crop and rotation, so only the look changes.
+  const renderedSrc = useRenderedPhoto(selectedPhoto?.src, showBefore ? { ...edits, adjustments: initialAdjustments } : edits)
 
   const editSelected = (change: (current: Edits) => Partial<Edits>) => {
     if (selectedPhoto) library.edit(selectedPhoto, change)
@@ -226,40 +210,20 @@ function App() {
     setIsFullscreen(true)
   }
 
-  const exportPhoto = () => {
+  const exportPhoto = async () => {
     if (!selectedPhoto) return
-    const image = new Image()
-    image.src = selectedPhoto.src
-    image.onload = () => {
-      const canvas = document.createElement('canvas')
-      canvas.width = image.naturalWidth
-      canvas.height = image.naturalHeight
-      const context = canvas.getContext('2d')
-      if (!context) return
-      // Rotation is a geometric transform, so it still happens at draw time;
-      // the actual tone/color adjustments now run on real pixels afterward
-      // (see imageAdjustments.ts) instead of relying on canvas's CSS-filter
-      // emulation, so the exported file matches the live preview exactly.
-      context.translate(canvas.width / 2, canvas.height / 2)
-      context.rotate((rotation * Math.PI) / 180)
-      context.drawImage(image, -image.naturalWidth / 2, -image.naturalHeight / 2)
-      if (!isNeutral(adjustments)) {
-        const imageData = context.getImageData(0, 0, canvas.width, canvas.height)
-        processImage({ data: imageData.data, width: canvas.width, height: canvas.height }, adjustments)
-        context.putImageData(imageData, 0, 0)
-      }
-      const link = document.createElement('a')
-      link.download = `${selectedPhoto.title}-sharply.jpg`
-      link.href = canvas.toDataURL('image/jpeg', 0.92)
-      link.click()
-    }
+    const canvas = renderPhoto(await loadImage(selectedPhoto.src), edits)
+    const link = document.createElement('a')
+    link.download = `${selectedPhoto.title}-sharply.jpg`
+    link.href = canvas.toDataURL('image/jpeg', 0.92)
+    link.click()
   }
 
   const openFilePicker = () => fileInputRef.current?.click()
   const isDeveloping = view === 'edit' && selectedPhoto !== undefined
 
   const sliders = (items: readonly (readonly [keyof Adjustments, string])[], min?: number) => items.map(([name, label]) => (
-    <AdjustmentSlider key={name} label={label} min={min} value={adjustments[name]} onChange={(value) => editSelected((current) => ({ adjustments: { ...current.adjustments, [name]: value } }))} />
+    <AdjustmentSlider key={name} label={label} min={min} value={edits.adjustments[name]} onChange={(value) => editSelected((current) => ({ adjustments: { ...current.adjustments, [name]: value } }))} />
   ))
 
   const header = (
@@ -308,8 +272,8 @@ function App() {
             </div>
           </div>
           {importMessages}
-          <div className={`canvas crop-${crop}`}>
-            <img style={{ transform: `scale(${zoom}) rotate(${rotation}deg)` }} src={(showBefore ? selectedPhoto.src : processedSrc) ?? selectedPhoto.src} alt={selectedPhoto.title} />
+          <div className="canvas">
+            <img style={{ transform: `scale(${zoom})` }} src={renderedSrc} alt={selectedPhoto.title} />
           </div>
           <div className="filmstrip">
             <button className="film-import" disabled={Boolean(importStatus)} onClick={openFilePicker}><Plus size={16} />Import</button>
@@ -325,7 +289,7 @@ function App() {
           <div className="panel-head">
             <span className="field-label">Controls</span>
             <button className="button outline small" onClick={() => library.resetEdits(selectedPhoto)}><RotateCcw size={16} /> Reset</button>
-            <button className="button primary small" onClick={exportPhoto}><Download size={16} /> Export</button>
+            <button className="button primary small" onClick={() => void exportPhoto()}><Download size={16} /> Export</button>
           </div>
           <section>
             <h2>Tone</h2>
@@ -337,7 +301,7 @@ function App() {
               <label className="profile">
                 <span className="field-label">Camera profile</span>
                 <span className="field-label" title={selectedPhoto.profile}>{selectedPhoto.profile?.replace(' Camera Color', '') ?? 'Embedded'}</span>
-                <select value={cameraProfile} onChange={(event) => void changeCameraProfile(event.target.value as CameraProfileKey)}>
+                <select value={edits.profile} onChange={(event) => void changeCameraProfile(event.target.value as CameraProfileKey)}>
                   <option value="auto">Auto (camera)</option>
                   <option value="canon">Canon Camera Color</option>
                   <option value="nikon">Nikon Camera Color</option>
@@ -368,7 +332,7 @@ function App() {
             <h2>Crop &amp; rotate</h2>
             <div className="ratio-buttons">
               {([['original', 'Original'], ['square', '1:1'], ['portrait', '4:5'], ['wide', '16:9']] as const).map(([value, label]) => (
-                <button className="button secondary small" aria-pressed={crop === value} key={value} onClick={() => editSelected(() => ({ crop: value }))}>{label}</button>
+                <button className="button secondary small" aria-pressed={edits.crop === value} key={value} onClick={() => editSelected(() => ({ crop: value }))}>{label}</button>
               ))}
               <button className="button outline small" onClick={() => editSelected((current) => ({ rotation: current.rotation + 90 }))}><RotateCw size={16} /> Rotate</button>
             </div>
@@ -404,7 +368,7 @@ function App() {
     )
   }
 
-  return <LibraryView library={library} header={header} messages={importMessages} isDragging={isDragging} dropTarget={dropTarget} onDevelop={() => setView('edit')} onExport={exportPhoto} />
+  return <LibraryView library={library} header={header} messages={importMessages} isDragging={isDragging} dropTarget={dropTarget} onDevelop={() => setView('edit')} onExport={() => void exportPhoto()} />
 }
 
 export default App

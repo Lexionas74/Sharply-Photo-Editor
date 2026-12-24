@@ -356,9 +356,6 @@ kbd {
 .stage .notice { margin-bottom: 12px; }
 .canvas { position: relative; flex: 1; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; border-radius: var(--radius-lg); overflow: hidden; }
 .canvas img { max-width: 100%; max-height: 100%; object-fit: contain; transition: transform .2s ease; }
-.canvas.crop-square { margin: 2% 14%; }
-.canvas.crop-portrait { margin: 1% 20%; }
-.canvas.crop-wide { margin: 5% 0; }
 
 .filmstrip { display: flex; gap: 8px; padding: 16px 2px 2px; overflow-x: auto; }
 .film-import, .film-thumb { flex: none; height: 72px; border-radius: var(--radius-lg); }

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { Adjustments, initialAdjustments, isNeutral } from './imageAdjustments'
+import { initialAdjustments } from './imageAdjustments'
+import { isUnedited, Look } from './renderPhoto'
 
 export type Photo = {
   key: string
@@ -17,7 +18,7 @@ export type Photo = {
 
 export type Marks = { rating: number; favorite: boolean; flagged: boolean; keywords: string[] }
 export type CameraProfileKey = 'auto' | 'canon' | 'nikon' | 'sony' | 'fujifilm' | 'panasonic' | 'olympus' | 'pentax' | 'leica'
-export type Edits = { adjustments: Adjustments; rotation: number; crop: 'original' | 'square' | 'portrait' | 'wide'; profile: CameraProfileKey }
+export type Edits = Look & { profile: CameraProfileKey }
 export type Collection = { name: string; photoKeys: string[] }
 export type Source = 'all' | 'rated' | 'favorites' | 'recent' | `collection:${string}`
 export type Filter = 'all' | 'unrated' | 'flagged'
@@ -57,10 +58,7 @@ export function useLibrary(photos: Photo[]) {
 
   const marksOf = (photo: Photo) => catalog.marks[photo.key] ?? NO_MARKS
   const editsOf = (key: string) => catalog.edits[key] ?? NO_EDITS
-  const isEdited = (photo: Photo) => {
-    const { adjustments, rotation, crop } = editsOf(photo.key)
-    return !isNeutral(adjustments) || rotation % 360 !== 0 || crop !== 'original'
-  }
+  const isEdited = (photo: Photo) => !isUnedited(editsOf(photo.key))
   const latestBatch = photos.at(-1)?.batch
 
   const photosIn = (from: Source) => {
