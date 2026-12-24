@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { readPreferences, shouldCheck, shouldOffer, snooze, summarizeNotes } from './updatePolicy.ts'
+import { readPreferences, shouldCheck, shouldOffer, snoozeFrom, summarizeNotes } from './updatePolicy.ts'
 
 const HOUR = 60 * 60 * 1000
 const NOW = Date.parse('2026-12-24T12:00:00Z')
@@ -21,7 +21,7 @@ test('never checks when automatic checks are off', () => {
 })
 
 test('"Not now" holds for a week', () => {
-  const snoozed = snooze({ ...defaults, lastCheck: NOW }, NOW)
+  const snoozed = { ...defaults, lastCheck: NOW, snoozedUntil: snoozeFrom(NOW) }
   assert.equal(shouldCheck(snoozed, NOW + 6 * 24 * HOUR), false)
   assert.equal(shouldCheck(snoozed, NOW + 7 * 24 * HOUR), true)
 })

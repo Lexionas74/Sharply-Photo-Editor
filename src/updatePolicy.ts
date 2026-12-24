@@ -42,8 +42,8 @@ export function shouldOffer({ skippedVersion }: UpdatePreferences, version: stri
   return version !== skippedVersion
 }
 
-export function snooze(preferences: UpdatePreferences, now: number): UpdatePreferences {
-  return { ...preferences, snoozedUntil: now + WEEK }
+export function snoozeFrom(now: number): number {
+  return now + WEEK
 }
 
 function plainText(markdown: string): string {
