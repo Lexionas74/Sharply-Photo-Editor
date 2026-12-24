@@ -1,12 +1,15 @@
 import { ReactNode, RefObject, useEffect, useState } from 'react'
 import { Maximize2, Minimize2, Moon, Search, Sun } from 'lucide-react'
 import { applyTheme, currentTheme, saveTheme } from './theme'
+import { UpdateMenu } from './UpdateMenu'
+import { Updates } from './useUpdates'
 
 type HeaderProps = {
   view: 'library' | 'edit'
   canDevelop: boolean
   isFullscreen: boolean
   searchRef: RefObject<HTMLInputElement | null>
+  updates: Updates
   onNavigate: (view: 'library' | 'edit') => void
   onSearch: (query: string) => void
   onToggleFullscreen: () => void
@@ -21,7 +24,7 @@ function Logo() {
   )
 }
 
-export function Header({ view, canDevelop, isFullscreen, searchRef, onNavigate, onSearch, onToggleFullscreen, children }: HeaderProps) {
+export function Header({ view, canDevelop, isFullscreen, searchRef, updates, onNavigate, onSearch, onToggleFullscreen, children }: HeaderProps) {
   const [theme, setTheme] = useState(currentTheme)
   useEffect(() => applyTheme(theme), [theme])
 
@@ -48,6 +51,7 @@ export function Header({ view, canDevelop, isFullscreen, searchRef, onNavigate, 
       <div className="header-end">
         <button className="button outline small square" onClick={onToggleFullscreen} title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}>{isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}</button>
         <button className="button outline small square" onClick={toggleTheme} title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}>{theme === 'dark' ? <Moon size={16} /> : <Sun size={16} />}</button>
+        <UpdateMenu updates={updates} />
         {children}
         <div className="avatar">SC</div>
       </div>

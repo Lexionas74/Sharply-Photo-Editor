@@ -16,6 +16,8 @@ use rayon::prelude::*;
 use serde::Serialize;
 use tauri::ipc::{InvokeBody, Request, Response};
 
+mod updates;
+
 const PREVIEW_EDGE: usize = 2400;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -415,7 +417,17 @@ fn decode_raw_full_size(request: Request<'_>) -> Result<Response, String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
-    .invoke_handler(tauri::generate_handler![decode_raw, decode_raw_full_size])
+    .plugin(tauri_plugin_updater::Builder::new().build())
+    .manage(updates::Updates::default())
+    .invoke_handler(tauri::generate_handler![
+      decode_raw,
+      decode_raw_full_size,
+      updates::check_for_update,
+      updates::install_update,
+      updates::cancel_update,
+      updates::restart_to_update,
+      updates::open_download_page
+    ])
     .setup(|app| {
       if cfg!(debug_assertions) {
         app.handle().plugin(
@@ -426,8 +438,9 @@ pub fn run() {
       }
       Ok(())
     })
-    .run(tauri::generate_context!())
-    .expect("error while running tauri application");
+    .build(tauri::generate_context!())
+    .expect("error while running tauri application")
+    .run(updates::on_run_event);
 }
 
 #[cfg(test)]
