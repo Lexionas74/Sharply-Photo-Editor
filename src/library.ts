@@ -1,17 +1,23 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { initialAdjustments } from './imageAdjustments'
-import { isUnedited, Look } from './renderPhoto'
+import type { Look } from './photoFrame'
+import { isUnedited } from './renderPhoto'
+import { saveSoon } from './saveSoon'
 import { remeasureRotation } from './uprightRotation'
 
 export type Photo = {
   key: string
   batch: number
-  src: string
+  file: File
+  // A small copy, for everywhere but Develop.
+  thumbnail: string
+  // The size of the picture that gets edited, in pixels.
+  width: number
+  height: number
   title: string
   location: string
   fileName: string
   kind: 'RAW' | 'JPG'
-  rawBytes?: Uint8Array
   cameraMake?: string
   cameraModel?: string
   profile?: string
@@ -49,6 +55,9 @@ function loadCatalog(): Catalog {
   }
 }
 
+// Everything is saved in one piece, so the larger the library, the longer it takes.
+const saving = saveSoon((catalog: Catalog) => localStorage.setItem(STORAGE_KEY, JSON.stringify(catalog)), 300)
+
 const sameText = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
 
 export function useLibrary(photos: Photo[]) {
@@ -58,7 +67,11 @@ export function useLibrary(photos: Photo[]) {
   const [sort, setSort] = useState<SortOrder>('imported')
   const [activeKey, select] = useState('')
 
-  useEffect(() => localStorage.setItem(STORAGE_KEY, JSON.stringify(catalog)), [catalog])
+  useEffect(() => saving.change(catalog), [catalog])
+  useEffect(() => {
+    window.addEventListener('pagehide', saving.finish)
+    return () => window.removeEventListener('pagehide', saving.finish)
+  }, [])
 
   const marksOf = (photo: Photo) => catalog.marks[photo.key] ?? NO_MARKS
   const editsOf = (key: string) => catalog.edits[key] ?? NO_EDITS
@@ -74,15 +87,19 @@ export function useLibrary(photos: Photo[]) {
     return photos.filter((photo) => collection?.photoKeys.includes(photo.key))
   }
 
-  const sourcePhotos = photosIn(source)
-  const filtered: Record<Filter, Photo[]> = {
-    all: sourcePhotos,
-    unrated: sourcePhotos.filter((photo) => marksOf(photo).rating === 0),
-    flagged: sourcePhotos.filter((photo) => marksOf(photo).flagged),
-  }
-  const visible = [...filtered[filter]]
-  if (sort === 'name') visible.sort((a, b) => a.fileName.localeCompare(b.fileName, undefined, { numeric: true }))
-  if (sort === 'rating') visible.sort((a, b) => marksOf(b).rating - marksOf(a).rating)
+  // Edits play no part in this, so moving a slider doesn't go over all photos.
+  const { filtered, visible } = useMemo(() => {
+    const sourcePhotos = photosIn(source)
+    const filtered: Record<Filter, Photo[]> = {
+      all: sourcePhotos,
+      unrated: sourcePhotos.filter((photo) => marksOf(photo).rating === 0),
+      flagged: sourcePhotos.filter((photo) => marksOf(photo).flagged),
+    }
+    const visible = [...filtered[filter]]
+    if (sort === 'name') visible.sort((a, b) => a.fileName.localeCompare(b.fileName, undefined, { numeric: true }))
+    if (sort === 'rating') visible.sort((a, b) => marksOf(b).rating - marksOf(a).rating)
+    return { filtered, visible }
+  }, [photos, catalog.marks, catalog.collections, source, filter, sort])
 
   // Marking a photo can take it out of the current list (a rated photo leaves
   // "Unrated"), in which case the first one still showing is selected.

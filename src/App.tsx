@@ -1,77 +1,20 @@
-import { ChangeEvent, DragEvent, useEffect, useRef, useState } from 'react'
-import { invoke } from '@tauri-apps/api/core'
+import { ChangeEvent, DragEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { Adjustments, initialAdjustments } from './imageAdjustments'
 import { AdjustmentSlider } from './AdjustmentSlider'
+import { background, startBackground } from './background'
 import { Header } from './Header'
 import { UpdateCard } from './UpdateCard'
 import { useUpdates } from './useUpdates'
 import { LibraryView } from './LibraryView'
-import { isUnedited, loadImage, Look, renderPhoto } from './renderPhoto'
 import { CameraProfileKey, Edits, Photo, photoKey, useLibrary } from './library'
+import { developPreview, pictureToEdit, pictureToExport } from './photoFiles'
+import { PhotoStage } from './PhotoStage'
 import { Check, ChevronRight, Download, ImagePlus, Minus, Plus, RotateCcw, RotateCw, Upload } from 'lucide-react'
-
-type RawDecodeResponse = { png: string; camera_make: string; camera_model: string; profile: string; turn: number }
 
 const RAW_EXTENSIONS = ['cr1', 'cr2', 'cr3', 'crw', 'nef', 'nrw', 'arw', 'srf', 'sr2', 'dng']
 
-// Decodes the base64 PNG the Rust side now returns. Base64 (a single
-// string) is far cheaper to send over Tauri's IPC bridge than the previous
-// `Vec<u8>`, which serialized as a JSON array with one element per byte.
-function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
-  const binary = atob(base64)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
-  return bytes
-}
-
-// RAW photos are shown at preview size, so exporting one develops the file
-// again with every pixel the camera recorded.
-async function loadFullSize(rawBytes: Uint8Array, profile: CameraProfileKey): Promise<HTMLImageElement> {
-  const png = await invoke<ArrayBuffer>('decode_raw_full_size', rawBytes, { headers: { profile } })
-  const src = URL.createObjectURL(new Blob([new Uint8Array(png)], { type: 'image/png' }))
-  try {
-    return await loadImage(src)
-  } finally {
-    URL.revokeObjectURL(src)
-  }
-}
-
-// Renders the photo with its edits (see renderPhoto.ts) and returns a data URL
-// of the result, or the original `src` when there is nothing to render.
-// Recomputes are debounced to one per animation frame, so a fast slider drag
-// reprocesses at most once per frame using the latest value rather than queuing
-// up every intermediate one. Until a photo's own result is ready its unedited
-// image is returned, never the last photo's.
-function useRenderedPhoto(src: string | undefined, { adjustments, rotation, crop }: Look): string | undefined {
-  const [rendered, setRendered] = useState<{ from: string; result: string }>()
-  const imageCache = useRef(new Map<string, HTMLImageElement>())
-  const frameRef = useRef<number | undefined>(undefined)
-
-  useEffect(() => {
-    const look = { adjustments, rotation, crop }
-    if (!src || isUnedited(look)) {
-      setRendered(undefined)
-      return
-    }
-
-    let cancelled = false
-    if (frameRef.current !== undefined) cancelAnimationFrame(frameRef.current)
-    frameRef.current = requestAnimationFrame(() => {
-      void (async () => {
-        const image = imageCache.current.get(src) ?? await loadImage(src)
-        imageCache.current.set(src, image)
-        if (cancelled) return
-        setRendered({ from: src, result: renderPhoto(image, look).toDataURL('image/png') })
-      })()
-    })
-
-    return () => {
-      cancelled = true
-    }
-  }, [src, adjustments, rotation, crop])
-
-  return rendered && rendered.from === src ? rendered.result : src
-}
+const isRaw = (file: File) => RAW_EXTENSIONS.includes(file.name.split('.').pop()?.toLowerCase() ?? '')
+const reasonOf = (error: unknown) => error instanceof Error ? error.message : String(error)
 
 function App() {
   const [photos, setPhotos] = useState<Photo[]>([])
@@ -86,15 +29,25 @@ function App() {
   const [importNote, setImportNote] = useState('')
   const [isExporting, setIsExporting] = useState(false)
   const [exportError, setExportError] = useState('')
+  const [openError, setOpenError] = useState('')
   const fileInputRef = useRef<HTMLInputElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const photoUrls = useRef<string[]>([])
   const importedKeys = useRef(new Set<string>())
   const batch = useRef(0)
+  const importing = useRef(Promise.resolve())
   const { selected: selectedPhoto, visible } = library
   const edits = library.editsOf(selectedPhoto?.key ?? '')
   const canDevelop = selectedPhoto !== undefined
   const updates = useUpdates()
+
+  // Stays the same while a slider moves, or hundreds of photos would be gone
+  // over at every step.
+  const filmstrip = useMemo(() => visible.map((photo) => (
+    <button className="film-thumb" aria-pressed={photo === selectedPhoto} key={photo.key} onClick={() => { library.select(photo.key); setShowBefore(false) }}>
+      <img src={photo.thumbnail} alt={photo.title} />
+    </button>
+  )), [visible, selectedPhoto])
 
   useEffect(() => () => photoUrls.current.forEach((url) => URL.revokeObjectURL(url)), [])
 
@@ -116,104 +69,94 @@ function App() {
 
   const importFiles = async (files: File[]) => {
     setImportError('')
-    const supported = files.filter((file) => {
-      const extension = file.name.split('.').pop()?.toLowerCase() ?? ''
-      const isRaw = RAW_EXTENSIONS.includes(extension)
-      return isRaw || file.type.startsWith('image/')
-    })
+    const supported = files.filter((file) => isRaw(file) || file.type.startsWith('image/'))
     const candidates = supported.filter((file) => !importedKeys.current.has(photoKey(file)))
     const skipped = supported.length - candidates.length
     setImportNote(skipped ? `${skipped} ${skipped === 1 ? 'photo is' : 'photos are'} already in your library.` : '')
     const currentBatch = (batch.current += 1)
     let importedCount = 0
     let completed = 0
-    setImportStatus(candidates.length > 1 ? `Importing 0 of ${candidates.length} photos...` : '')
+    const showProgress = () => setImportStatus(candidates.length > 1 ? `Importing ${completed} of ${candidates.length} photos...` : 'Importing photo...')
+    if (candidates.length > 0) showProgress()
     for (const file of candidates) {
-      const extension = file.name.split('.').pop()?.toLowerCase() ?? ''
-      const isRaw = RAW_EXTENSIONS.includes(extension)
       const key = photoKey(file)
       try {
-        let src: string
-        let rawBytes: Uint8Array | undefined
-        let rawDetails: Omit<RawDecodeResponse, 'png'> | undefined
-        if (isRaw) {
-          rawBytes = new Uint8Array(await file.arrayBuffer())
-          // Pass the Uint8Array itself (not Array.from(rawBytes)) so Tauri
-          // sends it over the fast binary IPC path instead of JSON-encoding
-          // every byte as a separate array element — that conversion was
-          // the main cause of the import lag on larger RAW files.
-          const decoded = await invoke<RawDecodeResponse>('decode_raw', { bytes: rawBytes, profile: library.editsOf(key).profile })
-          rawDetails = decoded
-          src = URL.createObjectURL(new Blob([base64ToBytes(decoded.png)], { type: 'image/png' }))
-        } else {
-          src = URL.createObjectURL(file)
-        }
-        photoUrls.current.push(src)
+        const raw = isRaw(file) ? await developPreview(file, key, library.editsOf(key).profile) : undefined
+        const { thumbnail, width, height } = await background.ask('thumbnail', raw?.picture ?? file)
         const importedPhoto: Photo = {
           key,
           batch: currentBatch,
-          src,
+          file,
+          thumbnail: URL.createObjectURL(thumbnail),
+          width,
+          height,
           title: file.name.replace(/\.[^/.]+$/, ''),
-          location: isRaw ? `${rawDetails?.camera_make ?? 'Camera'} RAW import` : 'Imported photo',
+          location: raw ? `${raw.cameraMake} RAW import` : 'Imported photo',
           fileName: file.name,
-          kind: isRaw ? 'RAW' : 'JPG',
-          rawBytes,
-          cameraMake: rawDetails?.camera_make,
-          cameraModel: rawDetails?.camera_model,
-          profile: rawDetails?.profile,
-          turn: rawDetails?.turn,
+          kind: raw ? 'RAW' : 'JPG',
+          cameraMake: raw?.cameraMake,
+          cameraModel: raw?.cameraModel,
+          profile: raw?.profile,
+          turn: raw?.turn,
         }
+        photoUrls.current.push(importedPhoto.thumbnail)
         importedKeys.current.add(key)
-        library.matchTurn(key, rawDetails?.turn ?? 0)
+        library.matchTurn(key, raw?.turn ?? 0)
         setPhotos((current) => [...current, importedPhoto])
-        if (importedCount === 0) library.open('recent')
+        // Only the first one brings up the library. The rest are added while the
+        // user goes on, possibly with editing.
+        if (importedCount === 0) {
+          library.open('recent')
+          setView('library')
+        }
         importedCount += 1
       } catch (error) {
-        setImportError((current) => current ? `${current} | ${file.name}: ${String(error)}` : `${file.name}: ${String(error)}`)
+        const problem = `Could not import ${file.name}: ${reasonOf(error)}`
+        setImportError((current) => current ? `${current} | ${problem}` : problem)
       } finally {
         completed += 1
-        if (candidates.length > 1) setImportStatus(`Importing ${completed} of ${candidates.length} photos...`)
-        await new Promise<void>((resolve) => window.setTimeout(resolve, 0))
+        showProgress()
       }
     }
     setImportStatus('')
-    if (importedCount === 0) return
-    setView('library')
+  }
+
+  // One import at a time. Photos dropped during another would slow the computer
+  // down, and could be added twice.
+  const queueImport = (files: File[]) => {
+    importing.current = importing.current.then(() => importFiles(files))
   }
 
   const changeCameraProfile = async (nextProfile: CameraProfileKey) => {
-    if (!selectedPhoto?.rawBytes) return
+    if (!selectedPhoto) return
     library.edit(selectedPhoto, () => ({ profile: nextProfile }))
     setImportError('')
     setImportStatus(`Applying ${nextProfile === 'auto' ? 'camera' : nextProfile} profile...`)
     try {
-      const decoded = await invoke<RawDecodeResponse>('decode_raw', { bytes: selectedPhoto.rawBytes, profile: nextProfile })
-      const src = URL.createObjectURL(new Blob([base64ToBytes(decoded.png)], { type: 'image/png' }))
-      photoUrls.current.push(src)
-      setPhotos((current) => current.map((photo) => photo.key === selectedPhoto.key ? { ...photo, src, cameraMake: decoded.camera_make, cameraModel: decoded.camera_model, profile: decoded.profile } : photo))
-      URL.revokeObjectURL(selectedPhoto.src)
-      photoUrls.current = photoUrls.current.filter((url) => url !== selectedPhoto.src)
+      const { picture, ...details } = await developPreview(selectedPhoto.file, selectedPhoto.key, nextProfile)
+      const thumbnail = URL.createObjectURL((await background.ask('thumbnail', picture)).thumbnail)
+      photoUrls.current.push(thumbnail)
+      setPhotos((current) => current.map((photo) => photo.key === selectedPhoto.key ? { ...photo, ...details, thumbnail } : photo))
+      URL.revokeObjectURL(selectedPhoto.thumbnail)
+      photoUrls.current = photoUrls.current.filter((url) => url !== selectedPhoto.thumbnail)
     } catch (error) {
       library.edit(selectedPhoto, () => ({ profile: edits.profile }))
-      setImportError(`Could not apply camera profile: ${String(error)}`)
+      setImportError(`Could not apply camera profile: ${reasonOf(error)}`)
     } finally {
       setImportStatus('')
     }
   }
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
-    void importFiles(Array.from(event.target.files ?? []))
+    queueImport(Array.from(event.target.files ?? []))
     event.target.value = ''
   }
 
   const handleDrop = (event: DragEvent<HTMLElement>) => {
     event.preventDefault()
     setIsDragging(false)
-    void importFiles(Array.from(event.dataTransfer.files))
+    queueImport(Array.from(event.dataTransfer.files))
   }
-
-  // "Before" keeps the crop and rotation, so only the look changes.
-  const renderedSrc = useRenderedPhoto(selectedPhoto?.src, showBefore ? { ...edits, adjustments: initialAdjustments } : edits)
 
   const editSelected = (change: (current: Edits) => Partial<Edits>) => {
     if (selectedPhoto) library.edit(selectedPhoto, change)
@@ -231,19 +174,19 @@ function App() {
 
   const exportPhoto = async () => {
     if (!selectedPhoto) return
-    const { title, src, rawBytes } = selectedPhoto
+    const { title, width } = selectedPhoto
     setExportError('')
     setIsExporting(true)
     try {
-      const preview = await loadImage(src)
-      const image = rawBytes ? await loadFullSize(rawBytes, edits.profile) : preview
-      const canvas = renderPhoto(image, edits, image.naturalWidth / preview.naturalWidth)
+      const jpeg = await startBackground().ask('exportJpeg', await pictureToExport(selectedPhoto, edits.profile), edits, width)
       const link = document.createElement('a')
       link.download = `${title}-sharply.jpg`
-      link.href = canvas.toDataURL('image/jpeg', 0.92)
+      link.href = URL.createObjectURL(jpeg)
       link.click()
+      // Saving it starts a moment later, and needs the address until then.
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 60_000)
     } catch (error) {
-      setExportError(`${title}: ${String(error)}`)
+      setExportError(`Could not export ${title}: ${reasonOf(error)}`)
     } finally {
       setIsExporting(false)
     }
@@ -272,8 +215,8 @@ function App() {
     <>
       {importStatus && <div className="notice" role="status">{importStatus}</div>}
       {importNote && <div className="notice" role="status">{importNote}</div>}
-      {importError && <div className="notice error" role="alert">Could not import RAW file. {importError}</div>}
-      {exportError && <div className="notice error" role="alert">Could not export photo. {exportError}</div>}
+      {importError && <div className="notice error" role="alert">{importError}</div>}
+      {exportError && <div className="notice error" role="alert">{exportError}</div>}
     </>
   )
 
@@ -304,16 +247,18 @@ function App() {
             </div>
           </div>
           {messages}
-          <div className="canvas">
-            <img style={{ transform: `scale(${zoom})` }} src={renderedSrc} alt={selectedPhoto.title} />
-          </div>
+          {openError && <div className="notice error" role="alert">{openError}</div>}
+          <PhotoStage
+            photo={selectedPhoto}
+            // "Before" keeps the crop and rotation, so only the look changes.
+            look={showBefore ? { ...edits, adjustments: initialAdjustments } : edits}
+            zoom={zoom}
+            open={() => { setOpenError(''); return pictureToEdit(selectedPhoto, edits.profile) }}
+            onProblem={(error) => setOpenError(`Could not open ${selectedPhoto.title}: ${reasonOf(error)}`)}
+          />
           <div className="filmstrip">
             <button className="film-import" disabled={Boolean(importStatus)} onClick={openFilePicker}><Plus size={16} />Import</button>
-            {visible.map((photo) => (
-              <button className="film-thumb" aria-pressed={photo === selectedPhoto} key={photo.key} onClick={() => { library.select(photo.key); setShowBefore(false) }}>
-                <img src={photo.src} alt={photo.title} />
-              </button>
-            ))}
+            {filmstrip}
           </div>
         </main>
 
@@ -333,7 +278,7 @@ function App() {
               <label className="profile">
                 <span className="field-label">Camera profile</span>
                 <span className="field-label" title={selectedPhoto.profile}>{selectedPhoto.profile?.replace(' Camera Color', '') ?? 'Embedded'}</span>
-                <select value={edits.profile} onChange={(event) => void changeCameraProfile(event.target.value as CameraProfileKey)}>
+                <select value={edits.profile} disabled={Boolean(importStatus)} onChange={(event) => void changeCameraProfile(event.target.value as CameraProfileKey)}>
                   <option value="auto">Auto (camera)</option>
                   <option value="canon">Canon Camera Color</option>
                   <option value="nikon">Nikon Camera Color</option>
