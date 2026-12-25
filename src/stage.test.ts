@@ -304,14 +304,18 @@ describeInBrowser('the photo in Develop', setUp, (run) => {
 
   test('a problem with a photo that is no longer shown is not reported', async () => {
     const problems = await run(async () => {
-      const { open, photo, pause } = (window as any).bench
+      const { open, photo, pause, until } = (window as any).bench
       const { show, drawn, problems } = open()
-      let tried = false
-      show(await photo('a', 100), { open: async () => { await pause(200); tried = true; throw new Error('the card is gone') } })
-      await pause(50)
-      show(await photo('b', 150))
+      // Both are made beforehand, so a busy computer can't be late with the second.
+      const [first, second] = [await photo('a', 100), await photo('b', 150)]
+      let fail: undefined | (() => void)
+      show(first, { open: () => new Promise((_, reject) => { fail = () => reject(new Error('the card is gone')) }) })
+      await until(() => fail, 'the first photo to be opened')
+      show(second)
+      fail!()
       await drawn(150)
-      return tried && problems
+      await pause(50)
+      return problems
     })
     assert.deepEqual(problems, [])
   })
