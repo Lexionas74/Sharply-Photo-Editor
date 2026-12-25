@@ -1,0 +1,79 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { changeEach, changedKeys, savePreset, sharedMarks, withLook, withPasted } from './catalog.ts'
+
+const NONE = { rating: 0, flagged: false }
+const [a, b] = [{ key: 'a' }, { key: 'b' }]
+
+test('every photo gets the change, and the others stay as they are', () => {
+  const before = { a: { rating: 1, flagged: true }, c: { rating: 5, flagged: false } }
+  const after = changeEach(before, [a, b], NONE, () => ({ rating: 3 }))
+  assert.deepEqual(after, { a: { rating: 3, flagged: true }, b: { rating: 3, flagged: false }, c: { rating: 5, flagged: false } })
+  assert.equal(after.c, before.c)
+  assert.equal(before.a.rating, 1)
+})
+
+test('when nothing changes, nothing is new', () => {
+  const before = { a: { rating: 1, flagged: true } }
+  assert.equal(changeEach(before, [a, b], NONE, (current) => ({ rating: current.rating })), before)
+})
+
+test('only photos that changed are stamped', () => {
+  const before = { a: { rating: 1, flagged: false } }
+  assert.deepEqual(changeEach(before, [a, b], NONE, () => ({ rating: 1 }), (photo) => ({ from: photo.key })), {
+    a: { rating: 1, flagged: false },
+    b: { rating: 1, flagged: false, from: 'b' },
+  })
+})
+
+test('finds what is different between two versions', () => {
+  const [same, old, next] = [{ n: 1 }, { n: 2 }, { n: 3 }]
+  assert.deepEqual(changedKeys({ same, old, gone: old }, { same, old: next, added: next }), ['old', 'gone', 'added'])
+  assert.deepEqual(changedKeys({ same }, { same }), [])
+})
+
+const marks = (rating: number, favorite: boolean, flagged: boolean, ...keywords: string[]) => ({ rating, favorite, flagged, keywords })
+
+test('the marks of one photo are its own', () => {
+  assert.deepEqual(sharedMarks([marks(3, true, false, 'beach')]), marks(3, true, false, 'beach'))
+})
+
+test('the marks of several photos are what they have in common', () => {
+  assert.deepEqual(sharedMarks([marks(3, true, false, 'Beach', 'sun'), marks(3, false, false, 'beach')]), marks(3, false, false, 'Beach'))
+  assert.equal(sharedMarks([marks(3, true, true), marks(4, true, true)]).rating, 0)
+})
+
+// Only as many sliders as it takes.
+const edits = (exposure: number, change: object = {}) => ({ adjustments: { exposure }, rotation: 0, crop: 'original', profile: 'auto', ...change }) as any
+const copied = { edits: edits(40, { rotation: 90, crop: 'square', profile: 'leica', turn: 90 }), isRaw: true }
+
+test('pasting leaves out crop and rotation', () => {
+  assert.deepEqual(withPasted(edits(5, { rotation: 180, crop: 'wide' }), copied, { crop: false, rotation: false }, true), edits(40, { rotation: 180, crop: 'wide', profile: 'leica' }))
+})
+
+test('crop and rotation can each be pasted too', () => {
+  const target = edits(5, { rotation: 180, crop: 'wide' })
+  assert.deepEqual(withPasted(target, copied, { crop: true, rotation: false }, true), edits(40, { rotation: 180, crop: 'square', profile: 'leica' }))
+  assert.deepEqual(withPasted(target, copied, { crop: false, rotation: true }, true), edits(40, { rotation: 90, crop: 'wide', profile: 'leica' }))
+})
+
+test('how far Sharply turned the copied photo is not pasted', () => {
+  assert.equal(withPasted(edits(5, { turn: 270 }), copied, { crop: true, rotation: true }, true).turn, 270)
+})
+
+test('camera profiles only go from RAW photos to RAW photos', () => {
+  assert.equal(withPasted(edits(5, { profile: 'canon' }), { ...copied, isRaw: false }, { crop: false, rotation: false }, true).profile, 'canon')
+  assert.equal(withPasted(edits(5, { profile: 'canon' }), copied, { crop: false, rotation: false }, false).profile, 'canon')
+  assert.equal(withLook(edits(5, { profile: 'canon' }), { adjustments: edits(1).adjustments, profile: 'sony' }, true).profile, 'sony')
+  assert.equal(withLook(edits(5, { profile: 'canon' }), { adjustments: edits(1).adjustments }, true).profile, 'canon')
+})
+
+const preset = (name: string, exposure: number) => ({ name, adjustments: edits(exposure).adjustments })
+
+test('presets are kept in the order they were saved in', () => {
+  assert.deepEqual(savePreset([preset('Warm', 1)], preset('Matte', 2)), [preset('Warm', 1), preset('Matte', 2)])
+})
+
+test('saving a preset under a name that exists replaces it', () => {
+  assert.deepEqual(savePreset([preset('Warm', 1), preset('Matte', 2)], preset('warm', 3)), [preset('warm', 3), preset('Matte', 2)])
+})
