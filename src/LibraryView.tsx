@@ -1,8 +1,10 @@
 import { DragEventHandler, ReactNode, useState } from 'react'
 import { ChevronDown, ChevronRight, CircleHelp, Clock, Download, Flag, Folder, Grid2X2, Heart, Images, List, PanelRight, Plus, SlidersHorizontal, Star, Tag, Trash2, X } from 'lucide-react'
+import { EditTools, type EditActions } from './EditTools'
 import { HelpDialog } from './HelpDialog'
 import { InlineInput } from './InlineInput'
 import { Filter, Library, Marks, SortOrder, Source } from './library'
+import { howToSelect } from './selection'
 
 type LibraryViewProps = {
   library: Library
@@ -11,7 +13,9 @@ type LibraryViewProps = {
   isDragging: boolean
   dropTarget: { onDragOver: DragEventHandler<HTMLElement>; onDragLeave: () => void; onDrop: DragEventHandler<HTMLElement> }
   onDevelop: () => void
+  actions: EditActions
   isExporting: boolean
+  exportLabel: string
   onExport: () => void
 }
 
@@ -28,7 +32,7 @@ function MarkIcons({ marks, edited }: { marks: Marks; edited: boolean }) {
   )
 }
 
-export function LibraryView({ library, header, messages, isDragging, dropTarget, onDevelop, isExporting, onExport }: LibraryViewProps) {
+export function LibraryView({ library, header, messages, isDragging, dropTarget, onDevelop, actions, isExporting, exportLabel, onExport }: LibraryViewProps) {
   const [layout, setLayout] = useState<'grid' | 'list'>('grid')
   const [panelOpen, setPanelOpen] = useState(true)
   const [helpOpen, setHelpOpen] = useState(false)
@@ -36,13 +40,15 @@ export function LibraryView({ library, header, messages, isDragging, dropTarget,
   const [addingKeyword, setAddingKeyword] = useState(false)
   const [confirmingDelete, setConfirmingDelete] = useState(false)
 
-  const { source, filter, visible, selected, collections } = library
+  const { source, filter, visible, selected, selection, collections } = library
+  const areSeveral = selection.length > 1
   const collectionName = source.startsWith('collection:') ? source.slice('collection:'.length) : undefined
   const title = collectionName ?? SOURCE_TITLES[source]
   const total = library.filtered.all.length
-  const photoCount = `${filter === 'all' ? '' : `${visible.length} of `}${total} ${total === 1 ? 'photo' : 'photos'}`
+  const photoCount = `${filter === 'all' ? '' : `${visible.length} of `}${total} ${total === 1 ? 'photo' : 'photos'}${areSeveral ? `, ${selection.length} selected` : ''}`
   const allCount = library.photosIn('all').length
-  const marks = selected && library.marksOf(selected)
+  // What all selected photos have in common. A change applies to all of them.
+  const marks = selected && library.sharedMarks()
 
   const emptyMessage = () => {
     if (filter === 'unrated' && total > 0) return 'Every photo here has a rating.'
@@ -100,7 +106,7 @@ export function LibraryView({ library, header, messages, isDragging, dropTarget,
               }}><Trash2 size={16} /> {confirmingDelete ? 'Click again to delete' : 'Delete collection'}</button>
             )}
             <button className="button outline" disabled={!selected} onClick={() => { setPanelOpen(true); setAddingKeyword(true) }}><Tag size={16} /> Add tags</button>
-            <button className="button primary" disabled={!selected || isExporting} onClick={onExport}><Download size={16} /> {isExporting ? 'Exporting...' : 'Export'}</button>
+            <button className="button primary" disabled={!selected || isExporting} onClick={onExport}><Download size={16} /> {exportLabel}</button>
             {!panelOpen && <button className="button outline panel-toggle" title="Show details" onClick={() => setPanelOpen(true)}><PanelRight size={16} /></button>}
           </div>
         </div>
@@ -127,7 +133,7 @@ export function LibraryView({ library, header, messages, isDragging, dropTarget,
         {visible.length === 0 && <p className="empty-note">{emptyMessage()}</p>}
         <div className={`photo-${layout} ${isDragging ? 'dragging' : ''}`}>
           {visible.map((photo) => (
-            <button className="photo-card" aria-pressed={photo === selected} key={photo.key} onClick={() => library.select(photo.key)}>
+            <button className="photo-card" aria-pressed={selection.includes(photo)} key={photo.key} onClick={(event) => library.select(photo.key, howToSelect(event))}>
               <span className="photo-image"><img src={photo.thumbnail} alt="" /><span className="badge">{photo.kind}</span></span>
               <span className="photo-source">{photo.location}</span>
               <MarkIcons marks={library.marksOf(photo)} edited={library.isEdited(photo)} />
@@ -140,11 +146,11 @@ export function LibraryView({ library, header, messages, isDragging, dropTarget,
       {panelOpen && (
         <aside className="panel">
           <div className="panel-head">
-            <span className="field-label">Selected photo</span>
+            <span className="field-label">{areSeveral ? 'Selected photos' : 'Selected photo'}</span>
             {selected && marks && (
               <>
-                <button className="button ghost small square" aria-pressed={marks.favorite} title={marks.favorite ? 'Remove from favorites' : 'Add to favorites'} onClick={() => library.mark(selected, { favorite: !marks.favorite })}><Heart size={16} /></button>
-                <button className="button ghost small square" aria-pressed={marks.flagged} title={marks.flagged ? 'Remove flag' : 'Flag'} onClick={() => library.mark(selected, { flagged: !marks.flagged })}><Flag size={16} /></button>
+                <button className="button ghost small square" aria-pressed={marks.favorite} title={marks.favorite ? 'Remove from favorites' : 'Add to favorites'} onClick={() => library.mark(selection, () => ({ favorite: !marks.favorite }))}><Heart size={16} /></button>
+                <button className="button ghost small square" aria-pressed={marks.flagged} title={marks.flagged ? 'Remove flag' : 'Flag'} onClick={() => library.mark(selection, () => ({ flagged: !marks.flagged }))}><Flag size={16} /></button>
               </>
             )}
             <button className="button ghost small square" title="Hide details" onClick={() => setPanelOpen(false)}><PanelRight size={16} /></button>
@@ -152,19 +158,24 @@ export function LibraryView({ library, header, messages, isDragging, dropTarget,
           {selected && marks ? (
             <>
               <img className="panel-image" src={selected.thumbnail} alt={selected.title} />
-              <h1>{selected.title}</h1>
+              <h1>{areSeveral ? `${selection.length} photos selected` : selected.title}</h1>
               <button className="button primary wide" onClick={onDevelop}><SlidersHorizontal size={16} /> Open in Develop <kbd>Ctrl D</kbd></button>
-              <dl>
-                <div><dt>File</dt><dd>{selected.fileName}</dd></div>
-                <div><dt>Source</dt><dd>Local import</dd></div>
-                <div><dt>Format</dt><dd>{selected.kind}</dd></div>
-              </dl>
+              {areSeveral
+                ? <p className="panel-hint selection-hint">{selected.title} is on show. Anything you change here changes all {selection.length}.</p>
+                : (
+                  <dl>
+                    <div><dt>File</dt><dd>{selected.fileName}</dd></div>
+                    <div><dt>Source</dt><dd>Local import</dd></div>
+                    <div><dt>Format</dt><dd>{selected.kind}</dd></div>
+                  </dl>
+                )}
+              <EditTools library={library} actions={actions} />
               <section>
                 <div className="section-head">
                   <h2>Rating</h2>
                   <div className="stars">
                     {[1, 2, 3, 4, 5].map((stars) => (
-                      <button key={stars} aria-label={`${stars} ${stars === 1 ? 'star' : 'stars'}`} aria-pressed={marks.rating >= stars} title={marks.rating === stars ? 'Clear rating' : undefined} onClick={() => library.mark(selected, { rating: marks.rating === stars ? 0 : stars })}><Star size={18} /></button>
+                      <button key={stars} aria-label={`${stars} ${stars === 1 ? 'star' : 'stars'}`} aria-pressed={marks.rating >= stars} title={marks.rating === stars ? 'Clear rating' : undefined} onClick={() => library.mark(selection, () => ({ rating: marks.rating === stars ? 0 : stars }))}><Star size={18} /></button>
                     ))}
                   </div>
                 </div>
@@ -174,19 +185,19 @@ export function LibraryView({ library, header, messages, isDragging, dropTarget,
                 {marks.keywords.length > 0 && (
                   <div className="keywords">
                     {marks.keywords.map((keyword) => (
-                      <button className="badge" key={keyword} title={`Remove ${keyword}`} onClick={() => library.mark(selected, { keywords: marks.keywords.filter((other) => other !== keyword) })}>{keyword} <X size={12} /></button>
+                      <button className="badge" key={keyword} title={`Remove ${keyword}`} onClick={() => library.removeKeyword(selection, keyword)}>{keyword} <X size={12} /></button>
                     ))}
                   </div>
                 )}
-                {addingKeyword && <InlineInput key={selected.key} label="Keyword, then Enter" onSubmit={(text) => library.addKeywords(selected, text)} onClose={() => setAddingKeyword(false)} />}
-                {!addingKeyword && marks.keywords.length === 0 && <p className="panel-hint">No keywords yet.</p>}
+                {addingKeyword && <InlineInput key={selected.key} label="Keyword, then Enter" onSubmit={(text) => library.addKeywords(selection, text)} onClose={() => setAddingKeyword(false)} />}
+                {!addingKeyword && marks.keywords.length === 0 && <p className="panel-hint">{areSeveral ? 'No keywords in common.' : 'No keywords yet.'}</p>}
               </section>
               <section>
                 <div className="section-head"><h2>Collections</h2></div>
                 {collections.length === 0 && <p className="panel-hint">Make one with New collection on the left.</p>}
                 <div className="keywords">
-                  {collections.map(({ name, photoKeys }) => (
-                    <button className="button secondary small" key={name} aria-pressed={photoKeys.includes(selected.key)} onClick={() => library.toggleInCollection(selected, name)}>{name}</button>
+                  {collections.map((collection) => (
+                    <button className="button secondary small" key={collection.name} aria-pressed={library.areInCollection(selection, collection)} onClick={() => library.toggleInCollection(selection, collection.name)}>{collection.name}</button>
                   ))}
                 </div>
               </section>

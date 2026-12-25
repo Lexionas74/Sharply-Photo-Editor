@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use tauri::ipc::{InvokeBody, Request, Response};
 
+mod exports;
 mod updates;
 
 const PREVIEW_EDGE: usize = 2400;
@@ -435,9 +436,14 @@ pub fn run() {
 
   tauri::Builder::default()
     .plugin(tauri_plugin_updater::Builder::new().build())
+    .plugin(tauri_plugin_dialog::init())
     .manage(updates::Updates::default())
+    .manage(exports::ExportFolder::default())
     .invoke_handler(tauri::generate_handler![
       decode_raw,
+      exports::choose_export_folder,
+      exports::save_export,
+      exports::show_export_folder,
       updates::check_for_update,
       updates::install_update,
       updates::cancel_update,
