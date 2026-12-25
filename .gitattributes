@@ -1,0 +1,2 @@
+# The tests compare these byte for byte, so Git on Windows mustn't change their line endings.
+src-tauri/fixtures/* -text
