@@ -3,14 +3,18 @@ import { createCpuRenderer } from './cpuRenderer'
 import { createGpuRenderer, type Picture, type Renderer } from './gpuRenderer'
 import type { Photo } from './library'
 import { createPacer } from './pacer'
-import { fitFrame, frameOf, type Look } from './photoFrame'
+import { fitTilted, roomToCrop } from './cropBox'
+import { fitFrame, frameOf, turnedSize, type Look } from './photoFrame'
 
 export type Scene = {
   photo: Photo
   look: Look
   zoom: number
-  // Reads the photo, which may take a moment.
+  // While the crop is being changed, the whole photo is on show, at this angle.
+  tilt?: number
+  // Read the photo, which may take a moment, and its small copy.
   open: () => Promise<Blob>
+  openSmall: () => Promise<Blob>
   onProblem: (error: unknown) => void
 }
 
@@ -18,15 +22,14 @@ export type Scene = {
 // least as large as a developed RAW photo.
 const copyEdge = () => Math.min(4096, Math.max(2400, Math.max(screen.width, screen.height) * devicePixelRatio))
 
-async function readThumbnail({ thumbnail, width, height }: Photo): Promise<Picture> {
-  const image = new Image()
-  image.src = thumbnail
-  await image.decode()
+async function readSmall(file: Blob, { width, height }: Photo): Promise<Picture> {
+  const image = await createImageBitmap(file)
   const canvas = document.createElement('canvas')
-  canvas.width = image.naturalWidth
-  canvas.height = image.naturalHeight
+  canvas.width = image.width
+  canvas.height = image.height
   const context = canvas.getContext('2d', { willReadFrequently: true })!
   context.drawImage(image, 0, 0)
+  image.close()
   return { pixels: context.getImageData(0, 0, canvas.width, canvas.height), width, height }
 }
 
@@ -58,16 +61,25 @@ export function createStage() {
     return next
   }
 
+  // Puts the canvas in place, and tells how many pixels to draw on it.
+  function arrange({ look, zoom, tilt }: Scene, { width, height, pixels }: Picture) {
+    const room = tilt === undefined ? space : roomToCrop(space)
+    const fit = fitFrame(frameOf(look, width, height), room, { zoom, density: devicePixelRatio, detail: pixels.width / width })
+    const { style } = renderer.canvas
+    style.width = `${fit.shown.width}px`
+    style.height = `${fit.shown.height}px`
+    style.transform = `scale(${zoom})`
+    if (tilt !== undefined) {
+      const full = turnedSize(look.rotation, { width, height })
+      style.transform = `rotate(${tilt}deg) scale(${fitTilted(full, room, tilt) / fitTilted(full, room)})`
+    }
+    return fit.pixels
+  }
+
   function draw(level: number) {
     // Never the photo before with the edits of this one.
     if (!host || !space.width || !scene || !ready || ready.photo.key !== scene.photo.key) return undefined
-    const { look, zoom } = scene
-    const { width, height, pixels } = ready.picture
-    const fit = fitFrame(frameOf(look, width, height), space, { zoom, density: devicePixelRatio, detail: pixels.width / width })
-    renderer.canvas.style.width = `${fit.shown.width}px`
-    renderer.canvas.style.height = `${fit.shown.height}px`
-    renderer.canvas.style.transform = `scale(${zoom})`
-    return renderer.draw(look, fit.pixels, level)
+    return renderer.draw(scene.look, arrange(scene, ready.picture), level)
   }
 
   const pacer = createPacer(draw)
@@ -88,7 +100,7 @@ export function createStage() {
     // The library's small copy stands in for the time being, unless the photo
     // is on show already and only its camera profile has changed.
     let finished = false
-    if (ready?.photo.key !== photo.key) readThumbnail(photo).then((picture) => finished || use(picture), () => {})
+    if (ready?.photo.key !== photo.key) scene!.openSmall().then((file) => readSmall(file, photo)).then((picture) => finished || use(picture), () => {})
 
     reading = reading.then(async () => {
       if (!wanted()) return
@@ -123,11 +135,15 @@ export function createStage() {
     },
 
     show(next: Scene) {
-      const isNew = scene?.photo !== next.photo
+      const last = scene
       scene = next
-      if (isNew) {
+      if (last?.photo !== next.photo) {
         failed = false
         read(next.photo)
+      } else if (last.tilt !== undefined && next.tilt !== undefined && last.zoom === next.zoom && JSON.stringify(last.look) === JSON.stringify(next.look)) {
+        // The browser can turn a finished picture by itself.
+        if (host && space.width && ready) arrange(next, ready.picture)
+        return
       }
       pacer.request()
     },

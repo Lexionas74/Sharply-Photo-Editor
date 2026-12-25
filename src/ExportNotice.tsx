@@ -11,17 +11,21 @@ export function ExportNotice({ exporting }: { exporting: Exporting }) {
     case 'exporting': {
       const { done, total, stopping } = status
       return (
-        <div className="notice export-notice" role="status">
-          <p>{stopping ? 'Finishing this photo...' : `Exporting ${Math.min(done + 1, total)} of ${total} photos...`}</p>
-          <progress value={done} max={total} aria-label="Export progress" />
-          <button className="button outline small" disabled={stopping} onClick={exporting.stop}>Stop</button>
+        <div className="notice closable" role="status">
+          <p>{stopping ? 'Finishing the last one...' : total > 1 ? `Exporting ${Math.min(done + 1, total)} of ${total} photos...` : 'Exporting photo...'}</p>
+          {total > 1 && (
+            <>
+              <progress value={done} max={total} aria-label="Export progress" />
+              <button className="button outline small" disabled={stopping} onClick={exporting.stop}>Stop</button>
+            </>
+          )}
         </div>
       )
     }
     case 'finished': {
       const { result, total, folder } = status
       return (
-        <div className={`notice export-notice ${result.failed.length > 0 ? 'error' : ''}`} role={result.failed.length > 0 ? 'alert' : 'status'}>
+        <div className={`notice closable ${result.failed.length > 0 ? 'error' : ''}`} role={result.failed.length > 0 ? 'alert' : 'status'}>
           <p>{describeExport(result, total, folder)}</p>
           {result.saved > 0 && <button className="button outline small" onClick={exporting.showFolder}>Show folder</button>}
           {close}
@@ -30,7 +34,7 @@ export function ExportNotice({ exporting }: { exporting: Exporting }) {
       )
     }
     case 'failed':
-      return <div className="notice export-notice error" role="alert"><p>{status.problem}</p>{close}</div>
+      return <div className="notice closable error" role="alert"><p>{status.problem}</p>{close}</div>
     default:
       return null
   }

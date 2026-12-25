@@ -18,7 +18,7 @@ async function setUp() {
   }
 
   async function photo(key: string, shade: number, thumbnail = shade + 10, [width, height] = [1200, 800]) {
-    return { key, kind: 'JPG', width, height, file: await grey(shade, width, height), thumbnail: URL.createObjectURL(await grey(thumbnail, width / 4, height / 4)) }
+    return { key, kind: 'JPG', width, height, file: await grey(shade, width, height), thumbnail: await grey(thumbnail, width / 4, height / 4) }
   }
 
   // Everything that reaches the screen, noted down as soon as it is drawn, with
@@ -65,6 +65,7 @@ async function setUp() {
       look: { adjustments: neutral, rotation: 0, crop: 'original' },
       zoom: 1,
       open: async () => { opened.push(photo.key); return photo.file },
+      openSmall: async () => photo.thumbnail,
       onProblem: (error: Error) => problems.push(error.message),
       ...change,
     })
@@ -104,20 +105,14 @@ describeInBrowser('the photo in Develop', setUp, (run) => {
   test('a thumbnail that comes late does not replace the photo', async () => {
     const shades = await run(async () => {
       const { open, photo, frames, pause } = (window as any).bench
-      const { decode } = HTMLImageElement.prototype
-      let decoded = false
-      HTMLImageElement.prototype.decode = async function () {
-        await pause(300)
-        decoded = true
-        return decode.call(this)
-      }
       const { show, drawn } = open()
-      show(await photo('a', 100, 50))
+      const a = await photo('a', 100, 50)
+      let isLate = true
+      show(a, { openSmall: async () => { await pause(300); isLate = false; return a.thumbnail } })
       await drawn(100)
-      const isLate = !decoded
+      if (!isLate) return undefined
       await pause(500)
-      HTMLImageElement.prototype.decode = decode
-      return isLate && frames.map(({ shade }: { shade: number }) => shade)
+      return frames.map(({ shade }: { shade: number }) => shade)
     })
     assert.ok(shades && !shades.includes(50), `drawn: ${shades}`)
   })
@@ -158,6 +153,20 @@ describeInBrowser('the photo in Develop', setUp, (run) => {
     assert.deepEqual(result, [0, [600, 400]])
   })
 
+  test('the picture is still there for a window that repaints later', async () => {
+    const shade = await run(async () => {
+      const { open, photo, pause } = (window as any).bench
+      const { show, drawn, canvas } = open()
+      show(await photo('a', 100))
+      await drawn(100)
+      await pause(200)
+      const copy = document.createElement('canvas').getContext('2d')!
+      copy.drawImage(canvas(), 0, 0)
+      return copy.getImageData(5, 5, 1, 1).data[0]
+    })
+    assert.equal(shade, 100)
+  })
+
   test('an edit shows without reading the photo again', async () => {
     const opened = await run(async () => {
       const { bench } = window as any
@@ -184,6 +193,35 @@ describeInBrowser('the photo in Develop', setUp, (run) => {
       return [canvas().style.width, canvas().style.transform, canvas().width]
     })
     assert.deepEqual(result, ['600px', 'scale(1.5)', 900])
+  })
+
+  test('while cropping, the photo is turned without drawing it again', async () => {
+    const result = await run(async () => {
+      const { open, photo, frames, pause, neutral } = (window as any).bench
+      const { show, drawn, canvas } = open([640, 440])
+      const a = await photo('a', 100)
+      const crop = (tilt: number) => show(a, { tilt, look: { adjustments: { ...neutral }, rotation: 0, crop: 'original' } })
+      crop(0)
+      await drawn(100)
+      await pause(300)
+      const [before, transforms] = [frames.length, [canvas().style.transform]]
+      for (const tilt of [10, 90]) {
+        crop(tilt)
+        transforms.push(canvas().style.transform)
+      }
+      await pause(300)
+      const drawnAgain = frames.length - before
+      show(a)
+      await pause(300)
+      return { size: canvas().style.width, transforms, drawnAgain, after: canvas().style.transform }
+    })
+    assert.equal(result.drawnAgain, 0)
+    assert.equal(result.transforms[0], 'rotate(0deg) scale(1)')
+    // 600 x 400 at 10 degrees is 660 wide and 498 high, and there's room for 600 x 400.
+    const [, angle, scale] = /rotate\((.+)deg\) scale\((.+)\)/.exec(result.transforms[1])!.map(Number)
+    assert.equal(angle, 10)
+    assert.ok(Math.abs(scale - 400 / (600 * Math.sin(Math.PI / 18) + 400 * Math.cos(Math.PI / 18))) < .001, `scaled by ${scale}`)
+    assert.deepEqual([result.size, result.after], ['640px', 'scale(1)'])
   })
 
   test('refits when the space changes', async () => {

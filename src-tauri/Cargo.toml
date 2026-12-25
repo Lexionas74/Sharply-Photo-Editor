@@ -1,12 +1,12 @@
 [package]
 name = "sharply"
-version = "0.4.1"
+version = "0.4.2"
 description = "A focused desktop photo editor"
 authors = ["Sharply"]
 license = ""
 repository = ""
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.89"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -24,10 +24,23 @@ log = "0.4"
 tauri = { version = "2.11.3", features = [] }
 tauri-plugin-log = "2"
 rawler = "0.8"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp", "bmp", "gif"] }
+jpeg-encoder = { version = "0.7", features = ["simd"] }
+fast_image_resize = { version = "6", features = ["rayon"] }
+moxcms = "0.8"
 rayon = "1"
 open = "5"
 # These are the last releases that support Tauri 2.11. Raise all of them together.
 tauri-plugin-updater = "~2.12"
 tauri-plugin-dialog = "~2.7"
 tempfile = "3"
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
+# Developing photos without any optimisation takes minutes in the tests.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

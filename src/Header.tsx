@@ -49,7 +49,7 @@ export function Header({ view, canDevelop, isFullscreen, searchRef, updates, can
       </div>
       <label className="search">
         <Search size={16} />
-        <input ref={searchRef} type="search" placeholder="Search imported photos" aria-label="Search imported photos" onChange={(event) => onSearch(event.target.value)} />
+        <input ref={searchRef} type="search" placeholder="Search imported photos" aria-label="Search imported photos" onChange={(event) => onSearch(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur() }} />
         <kbd>Ctrl K</kbd>
       </label>
       <div className="header-end">

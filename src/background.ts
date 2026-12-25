@@ -56,5 +56,5 @@ export function startBackground(idleTime = 2000) {
   }
 }
 
-// For reading photos. Exports get their own, so that they hold up nothing else.
+// For reading photos.
 export const background = startBackground()

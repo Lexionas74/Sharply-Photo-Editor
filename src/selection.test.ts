@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { pick, showing, type Selection } from './selection.ts'
+import { pick, showing, step, type Selection } from './selection.ts'
 
 const visible = ['a', 'b', 'c', 'd', 'e']
 const select = (...keys: string[]): Selection => ({ active: keys[0], keys })
@@ -56,4 +56,46 @@ test('nothing is selected when nothing is showing', () => {
 
 test('selected photos are in the order they are shown in', () => {
   assert.deepEqual(showing({ active: 'd', keys: ['d', 'a', 'c'] }, visible).keys, ['a', 'c', 'd'])
+})
+
+test('when a photo leaves the list, the next one is selected, or else the one before', () => {
+  const left = (key: string, visible: string[]) => showing({ ...select(key), wasIn: ['a', 'b', 'c', 'd', 'e'] }, visible).active
+  assert.equal(left('b', ['a', 'c', 'd', 'e']), 'c')
+  assert.equal(left('b', ['a', 'e']), 'e')
+  assert.equal(left('e', ['a', 'c', 'd']), 'd')
+  assert.equal(left('b', ['x']), 'x')
+})
+
+test('the arrow keys go to the next photo and stop at either end', () => {
+  const go = (from: string, by: number) => step(select(from), visible, by, false)
+  assert.deepEqual(go('b', 1), select('c'))
+  assert.deepEqual(go('b', -1), select('a'))
+  assert.deepEqual(go('a', -1), select('a'))
+  assert.deepEqual(go('e', 1), select('e'))
+  assert.deepEqual(step(select('b', 'c'), visible, 1, false), select('c'))
+})
+
+test('a row down in a grid is the photo below, or the last one', () => {
+  // a b c
+  // d e
+  const go = (from: string, by: number) => step(select(from), visible, by, false).active
+  assert.deepEqual(['a', 'b', 'c', 'd', 'e'].map((from) => go(from, 3)), ['d', 'e', 'e', 'd', 'e'])
+  assert.deepEqual(['a', 'b', 'c', 'd', 'e'].map((from) => go(from, -3)), ['a', 'b', 'c', 'a', 'b'])
+})
+
+test('with Shift, the arrow keys make the selection longer and shorter', () => {
+  let selection = select('c')
+  const extend = (by: number) => (selection = step(selection, visible, by, true)).keys.join('')
+  assert.deepEqual([1, 1, 1, -1, -1, -1, -1, 1].map(extend), ['cd', 'cde', 'cde', 'cd', 'c', 'bc', 'abc', 'bc'])
+  assert.equal(selection.active, 'c')
+  assert.equal(selection.head, 'b')
+})
+
+test('Shift with an arrow key goes on from what Shift-click selected', () => {
+  assert.deepEqual(step(pick(select('b'), 'd', visible, 'range'), visible, 1, true).keys, ['b', 'c', 'd', 'e'])
+  assert.deepEqual(step(pick(select('d'), 'b', visible, 'range'), visible, -1, true).keys, ['a', 'b', 'c', 'd'])
+})
+
+test('the arrow keys do nothing in an empty list', () => {
+  assert.deepEqual(step({ active: '', keys: [] }, [], 1, false), { active: '', keys: [] })
 })

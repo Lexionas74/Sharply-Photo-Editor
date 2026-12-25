@@ -1,49 +1,68 @@
-import { invoke } from '@tauri-apps/api/core'
+import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import type { CameraProfileKey, Photo } from './library'
 import { keepRecent } from './recent'
 
-export type DevelopedRaw = { picture: Blob; cameraMake: string; cameraModel: string; profile: string; turn: number }
+// What src-tauri/src/library.rs knows about a photo. The files are read there,
+// and this only asks for them by key.
+export type SavedPhoto = {
+  key: string
+  path: string
+  // Photos imported together have the same batch, and a place in it.
+  batch: number
+  place: number
+  kind: 'RAW' | 'JPG' | 'PNG' | 'TIFF' | 'WEBP' | 'BMP' | 'GIF'
+  // The size of the picture that gets edited, and of an exported file.
+  width: number
+  height: number
+  fullWidth: number
+  fullHeight: number
+  cameraMake: string
+  cameraModel: string
+  // The camera profile it was developed with: its name, and what was asked for.
+  profile: string
+  developedAs: CameraProfileKey
+  turn: number
+  // What its small copy is called.
+  id: string
+}
 
-// Photos stay where they are on the disk and are read again when needed. What
-// goes wrong later on doesn't say why, so this finds out if a file is gone.
-async function check(file: File): Promise<File> {
-  try {
-    await file.slice(0, 1).arrayBuffer()
-    return file
-  } catch {
-    throw new Error("The file can't be read any more. Is the card or drive that it's on still connected?")
+// Photos that the user chose. `known` of them are in the library already, and
+// `moved` of those were in another place.
+export type Found = { photos: { key: string; fileName: string }[]; known: number; moved: number }
+
+export function photoOf(saved: SavedPhoto): Photo {
+  // Windows has its own separator, which elsewhere can be part of a name.
+  const separator = saved.path.startsWith('/') ? '/' : /[\\/]/
+  const folders = saved.path.split(separator)
+  const fileName = folders.pop() ?? ''
+  return {
+    ...saved,
+    fileName,
+    folder: saved.path.slice(0, -fileName.length - 1),
+    title: fileName.replace(/\.[^/.]+$/, ''),
+    location: saved.kind === 'RAW' ? `${saved.cameraMake} RAW import` : 'Imported photo',
+    // Another picture needs another address, or the old one stays on show.
+    thumbnail: `${convertFileSrc(saved.id, 'thumbnail')}?${saved.developedAs}`,
   }
 }
 
-// Has the RAW file turned into a picture by `decode_raw` in src-tauri/src/lib.rs.
-async function develop(file: File, profile: CameraProfileKey, size: 'preview' | 'full'): Promise<DevelopedRaw> {
-  await check(file)
-  // Tauri sends bytes as they are only when they are all there is to send.
-  // Inside an object they'd be written out as text first, which takes longer
-  // than developing the photo does.
-  const reply = await invoke<ArrayBuffer>('decode_raw', await file.arrayBuffer(), { headers: { profile, size } })
-  // The length of the details, the details as JSON, then the picture.
-  const length = new DataView(reply).getUint32(0, true)
-  const details = JSON.parse(new TextDecoder().decode(new Uint8Array(reply, 4, length)))
-  return { ...details, picture: new Blob([new Uint8Array(reply, 4 + length)], { type: 'image/png' }) }
+// Nothing, if another Sharply has the library open.
+export async function openLibrary(): Promise<{ photos: Photo[]; damaged: boolean } | undefined> {
+  const opened = await invoke<{ photos: SavedPhoto[]; damaged: boolean } | null>('open_library')
+  return opened ? { ...opened, photos: opened.photos.map(photoOf) } : undefined
 }
 
-// A developed photo is about 6 MB. Keeping that for hundreds of them would fill
-// the memory of most laptops, and developing one again takes about a second.
-const recent = keepRecent<DevelopedRaw>(8)
+export const choosePhotos = () => invoke<Found>('choose_photos')
+export const importPhoto = async (key: string, batch: number, place: number, profile: CameraProfileKey) => photoOf(await invoke('import_photo', { key, batch, place, profile }))
+export const developPhoto = async (key: string, profile: CameraProfileKey) => photoOf(await invoke('develop_photo', { key, profile }))
+export const removePhotos = (keys: string[]) => invoke('remove_photos', { keys })
 
-export function developPreview(file: File, key: string, profile: CameraProfileKey): Promise<DevelopedRaw> {
-  return recent(`${profile} ${key}`, () => develop(file, profile, 'preview'))
-}
+// Pages can show thumbnails by their address, but not read their pixels.
+export const readThumbnail = async ({ id }: Photo) => new Blob([await invoke<ArrayBuffer>('open_thumbnail', { id })])
 
-type Source = Pick<Photo, 'kind' | 'file' | 'key'>
+// The photo in Develop and the ones on either side of it.
+const recent = keepRecent<Blob>(3)
 
-export async function pictureToEdit({ kind, file, key }: Source, profile: CameraProfileKey): Promise<Blob> {
-  return kind === 'RAW' ? (await developPreview(file, key, profile)).picture : check(file)
-}
-
-// RAW photos are edited at preview size, so exporting one develops the file
-// again with every pixel that the camera recorded.
-export async function pictureToExport({ kind, file }: Source, profile: CameraProfileKey): Promise<Blob> {
-  return kind === 'RAW' ? (await develop(file, profile, 'full')).picture : check(file)
+export function pictureToEdit({ key }: Photo, profile: CameraProfileKey): Promise<Blob> {
+  return recent(`${profile} ${key}`, async () => new Blob([await invoke<ArrayBuffer>('open_photo', { key, profile })]))
 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { describeInBrowser } from '../tests/page.ts'
 import { initialAdjustments, type Adjustments } from './imageAdjustments.ts'
-import type { Crop } from './photoFrame.ts'
+import type { Crop, Place } from './photoFrame.ts'
 
 // Draws pictures with the graphics code in a real browser and holds them
 // against the reference maths in imageAdjustments.ts.
@@ -11,6 +11,8 @@ type Case = {
   adjustments?: Partial<Adjustments>
   rotation?: number
   crop?: Crop
+  straighten?: number
+  place?: Place
   photo?: [width: number, height: number]
   // Work on a copy this many times smaller than the photo.
   copy?: number
@@ -23,8 +25,9 @@ type Case = {
 async function setUp() {
   const load = (name: string) => import(`/${name}`)
   const { createGpuRenderer } = await load('gpuRenderer')
-  const { processImage } = await load('imageAdjustments')
-  const RATIOS = { square: 1, portrait: 4 / 5, wide: 16 / 9 }
+  const { processImage, initialAdjustments: neutral } = await load('imageAdjustments')
+  const { frameOf } = await load('photoFrame')
+  const RATIOS = { square: 1, portrait: 4 / 5, wide: 16 / 9, free: 1 }
   type Pixels = { data: Uint8ClampedArray; width: number; height: number }
 
   // Soft colour, fine grain, hard edges, and no two corners alike.
@@ -90,6 +93,29 @@ async function setUp() {
     return picture
   }
 
+  // The same for any crop at any angle: each pixel of the finished picture is a
+  // mix of the four around the place it comes from.
+  function straightened(photo: Pixels, { adjustments, rotation = 0, crop = 'original', straighten, place }: Case): Pixels {
+    const turned = reference(photo, { rotation, adjustments: { ...neutral } })
+    const { width, height, angle, centre } = frameOf({ rotation, crop, straighten, place }, photo.width, photo.height)
+    const picture = { data: new Uint8ClampedArray(width * height * 4), width, height }
+    const [cos, sin] = [Math.cos(angle), Math.sin(angle)]
+    const at = (x: number, y: number, channel: number) => turned.data[(Math.min(Math.max(y, 0), turned.height - 1) * turned.width + Math.min(Math.max(x, 0), turned.width - 1)) * 4 + channel]
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const [right, below] = [x + .5 - width / 2, y + .5 - height / 2]
+        const [fromX, fromY] = [centre[0] + right * cos + below * sin - .5, centre[1] + below * cos - right * sin - .5]
+        const [left, top] = [Math.floor(fromX), Math.floor(fromY)]
+        const [u, v] = [fromX - left, fromY - top]
+        for (let channel = 0; channel < 4; channel += 1) {
+          picture.data[(y * width + x) * 4 + channel] = (at(left, top, channel) * (1 - u) + at(left + 1, top, channel) * u) * (1 - v) + (at(left, top + 1, channel) * (1 - u) + at(left + 1, top + 1, channel) * u) * v
+        }
+      }
+    }
+    processImage(picture, adjustments)
+    return picture
+  }
+
   // One renderer for everything, the way the app uses it.
   const renderer = createGpuRenderer()
   if (!renderer) throw new Error('This browser has no WebGL2')
@@ -98,11 +124,11 @@ async function setUp() {
   // Colour differences, from 0 to 255. `max` leaves out the most different one
   // in a thousand: hard edges, where rounding can fall either side.
   function compare(options: Case) {
-    const { rotation = 0, crop = 'original', photo: [width, height] = [360, 240], copy = 1, level = 0, view = 1 } = options
+    const { rotation = 0, crop = 'original', straighten, place, photo: [width, height] = [360, 240], copy = 1, level = 0, view = 1 } = options
     const photo = testPhoto(width, height)
-    const expected = shrink(reference(photo, options), copy * view)
+    const expected = shrink((straighten || place ? straightened : reference)(photo, options), copy * view)
     renderer.setPicture({ pixels: shrink(photo, copy), width, height })
-    void renderer.draw({ adjustments: options.adjustments, rotation, crop }, expected, level)
+    void renderer.draw({ adjustments: options.adjustments, rotation, crop, straighten, place }, expected, level)
     const actual = new Uint8Array(expected.data.length)
     gl.readPixels(0, 0, expected.width, expected.height, gl.RGBA, gl.UNSIGNED_BYTE, actual)
     const error = gl.getError()
@@ -166,6 +192,22 @@ describeInBrowser('drawing on the graphics chip', setUp, (run) => {
     }
   })
 
+  test('a crop anywhere in the photo matches the reference', async () => {
+    const adjustments = { exposure: 10, clarity: 40, vignette: 80 }
+    for (const rotation of [0, 90, 180, 270]) {
+      await matches({ rotation, crop: 'square', place: { x: .3, y: .6, scale: .5 }, adjustments })
+      await matches({ rotation, crop: 'free', place: { x: .7, y: .2, scale: .4, ratio: 2.5 }, adjustments })
+    }
+  })
+
+  // Graphics chips mix pixels in steps of 1/256, which shows in fine grain.
+  test('a straightened photo matches the reference', async () => {
+    for (const straighten of [-30, -1.3, .1, 7.5, 45]) {
+      for (const rotation of [0, 90]) await matches({ straighten, rotation, adjustments: { exposure: 10, vignette: 80 } }, { mean: .6, max: 3 })
+      await matches({ straighten, rotation: 180, crop: 'wide', place: { x: .4, y: .6, scale: .5 } }, { mean: .6, max: 3 })
+    }
+  })
+
   test('a smaller view averages the finished pixels', async () => {
     for (const view of [2, 4]) await matches({ view, photo, adjustments: everything })
   })
@@ -200,6 +242,14 @@ describeInBrowser('drawing on the graphics chip', setUp, (run) => {
     assert.equal(await drawings({ adjustments }, { adjustments }), 1)
     assert.equal(await drawings({ adjustments }, { adjustments: { ...adjustments, vignette: 60 } }), 1)
     assert.ok(await drawings({ adjustments }, { adjustments: { ...adjustments, clarity: 31 } }) > 1)
+  })
+
+  test('moving the crop or straightening draws the photo anew', async () => {
+    const adjustments = { ...initialAdjustments, exposure: 20, clarity: 30 }
+    const place = { x: .4, y: .5, scale: .5 }
+    assert.ok(await drawings({ adjustments }, { adjustments, straighten: 2 }) > 1)
+    assert.ok(await drawings({ adjustments, crop: 'square', place }, { adjustments, crop: 'square', place: { ...place, x: .6 } }) > 1)
+    assert.equal(await drawings({ adjustments, crop: 'square', place }, { adjustments, crop: 'square', place: { ...place } }), 1)
   })
 
   test('a draft never takes the place of a finer picture of the same edits', async () => {

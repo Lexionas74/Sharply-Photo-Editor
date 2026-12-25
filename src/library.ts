@@ -1,32 +1,22 @@
-import { useEffect, useMemo, useState } from 'react'
-import { changeEach, changedKeys, sameText, savePreset, sharedMarks, styleOf, withLook, withPasted, type Copied, type PasteParts, type Preset } from './catalog'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { changeEach, changedKeys, packed, sameText, savePreset, sharedMarks, styleOf, unpacked, withKeysOfToday, withLook, withPasted, type Copied, type PasteParts, type Preset } from './catalog'
 import { amend, record, redo, startHistory, undo } from './history'
 import { initialAdjustments } from './imageAdjustments'
+import { reasonOf } from './exportAll'
+import type { SavedPhoto } from './photoFiles'
 import type { Look } from './photoFrame'
 import { isUnedited } from './renderPhoto'
 import { saveSoon } from './saveSoon'
-import { pick, showing, type HowToSelect, type Selection } from './selection'
+import { pick, showing, step, type HowToSelect, type Selection } from './selection'
 import { remeasureRotation } from './uprightRotation'
 
-export type Photo = {
-  key: string
-  batch: number
-  file: File
-  // A small copy, for everywhere but Develop.
-  thumbnail: string
-  // The size of the picture that gets edited, in pixels.
-  width: number
-  height: number
+export type Photo = SavedPhoto & {
   title: string
-  location: string
   fileName: string
-  kind: 'RAW' | 'JPG'
-  cameraMake?: string
-  cameraModel?: string
-  // The camera profile it was developed with: its name, and what was asked for.
-  profile?: string
-  developedAs?: CameraProfileKey
-  turn?: number
+  folder: string
+  location: string
+  // The address of a small copy, for everywhere but Develop.
+  thumbnail: string
 }
 
 export type Marks = { rating: number; favorite: boolean; flagged: boolean; keywords: string[] }
@@ -44,37 +34,43 @@ const STORAGE_KEY = 'sharply-catalog'
 const NO_MARKS: Marks = { rating: 0, favorite: false, flagged: false, keywords: [] }
 const NO_EDITS: Edits = { adjustments: initialAdjustments, rotation: 0, crop: 'original', profile: 'auto' }
 
-// The webview never sees a file's path, so a photo is recognised by its name,
-// size and modified time. That is what lets its marks and edits come back when
-// the same file is imported again after a restart.
-export function photoKey(file: File): string {
-  return `${file.name}|${file.size}|${file.lastModified}`
-}
-
 function loadCatalog(): Catalog {
   const empty: Catalog = { marks: {}, edits: {}, collections: [], presets: [] }
   try {
-    return { ...empty, ...JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') }
+    const saved = withKeysOfToday<Catalog>({ ...empty, ...JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') })
+    return { ...saved, edits: Object.fromEntries(Object.entries(saved.edits).map(([key, edits]) => [key, unpacked(edits)])), presets: saved.presets.map(unpacked) }
   } catch {
     return empty
   }
 }
 
 // Everything is saved in one piece, so the larger the library, the longer it takes.
-const saving = saveSoon((catalog: Catalog) => localStorage.setItem(STORAGE_KEY, JSON.stringify(catalog)), 300)
+let onSaved = (_problem?: string) => {}
+const saving = saveSoon((catalog: Catalog) => {
+  try {
+    localStorage.setItem(STORAGE_KEY, packed(catalog))
+    onSaved()
+  } catch (error) {
+    onSaved(reasonOf(error))
+  }
+}, 300)
+
+type Lists = Pick<Catalog, 'marks' | 'collections'>
+
+function photosIn(source: Source, photos: Photo[], { marks, collections }: Lists): Photo[] {
+  const marksOf = (photo: Photo) => marks[photo.key] ?? NO_MARKS
+  if (source === 'all') return photos
+  if (source === 'recent') return photos.filter(({ batch }) => batch === photos.at(-1)?.batch)
+  if (source === 'rated') return photos.filter((photo) => marksOf(photo).rating > 0)
+  if (source === 'favorites') return photos.filter((photo) => marksOf(photo).favorite)
+  const keys = new Set(collections.find(({ name }) => source === `collection:${name}`)?.photoKeys)
+  return photos.filter(({ key }) => keys.has(key))
+}
 
 // The photos in a list, for each filter and then in the order they're shown in.
-function listPhotos(photos: Photo[], { marks, collections }: Pick<Catalog, 'marks' | 'collections'>, source: Source, filter: Filter, sort: SortOrder) {
-  const marksOf = (photo: Photo) => marks[photo.key] ?? NO_MARKS
-  const isListed = (): (photo: Photo) => boolean => {
-    if (source === 'all') return () => true
-    if (source === 'recent') return ({ batch }) => batch === photos.at(-1)?.batch
-    if (source === 'rated') return (photo) => marksOf(photo).rating > 0
-    if (source === 'favorites') return (photo) => marksOf(photo).favorite
-    const keys = new Set(collections.find(({ name }) => source === `collection:${name}`)?.photoKeys)
-    return ({ key }) => keys.has(key)
-  }
-  const listed = photos.filter(isListed())
+function listPhotos(photos: Photo[], lists: Lists, source: Source, filter: Filter, sort: SortOrder) {
+  const marksOf = (photo: Photo) => lists.marks[photo.key] ?? NO_MARKS
+  const listed = photosIn(source, photos, lists)
   const filtered: Record<Filter, Photo[]> = {
     all: listed,
     unrated: listed.filter((photo) => marksOf(photo).rating === 0),
@@ -91,10 +87,13 @@ const isRaw = ({ kind }: Photo) => kind === 'RAW'
 
 export function useLibrary(photos: Photo[]) {
   const [history, setHistory] = useState(() => startHistory(loadCatalog()))
-  const [source, setSource] = useState<Source>('recent')
+  const [source, setSource] = useState<Source>('all')
   const [filter, setFilter] = useState<Filter>('all')
   const [sort, setSort] = useState<SortOrder>('imported')
   const [picked, setPicked] = useState<Selection>({ active: '', keys: [] })
+  // The photo that the list should scroll to. A new object asks for it again.
+  const [reveal, setReveal] = useState<{ key: string }>()
+  const [saveProblem, setSaveProblem] = useState<string>()
   const [copied, setCopied] = useState<Copied>()
   const [pasteParts, setPasteParts] = useState<PasteParts>({ crop: false, rotation: false })
 
@@ -103,6 +102,7 @@ export function useLibrary(photos: Photo[]) {
 
   useEffect(() => saving.change(catalog), [catalog])
   useEffect(() => {
+    onSaved = setSaveProblem
     window.addEventListener('pagehide', saving.finish)
     return () => window.removeEventListener('pagehide', saving.finish)
   }, [])
@@ -110,28 +110,52 @@ export function useLibrary(photos: Photo[]) {
   const marksOf = (photo: Photo) => marks[photo.key] ?? NO_MARKS
   const editsOf = (key: string) => edits[key] ?? NO_EDITS
   const isEdited = (photo: Photo) => !isUnedited(editsOf(photo.key))
-  const photosIn = (from: Source) => listPhotos(photos, catalog, from, 'all', 'imported').visible
+  const counts = useMemo(() => new Map<Source, number>(), [photos, marks, collections])
+  const countIn = (from: Source) => {
+    if (!counts.has(from)) counts.set(from, photosIn(from, photos, catalog).length)
+    return counts.get(from)!
+  }
 
   // Edits play no part in these two, so moving a slider doesn't go over all photos.
   const { filtered, visible } = useMemo(() => listPhotos(photos, { marks, collections }, source, filter, sort), [photos, marks, collections, source, filter, sort])
   // Marking photos can take them out of the current list (a rated photo leaves
-  // "Unrated"), in which case the first one still showing is selected.
-  const { selected, selection } = useMemo(() => {
+  // "Unrated"), in which case the next one is selected.
+  const { selected, selection, isSelected } = useMemo(() => {
     const { active, keys } = showing(picked, keysOf(visible))
-    const isSelected = new Set(keys)
-    return { selected: visible.find(({ key }) => key === active), selection: visible.filter(({ key }) => isSelected.has(key)) }
+    const all = new Set(keys)
+    const isSelected = ({ key }: { key: string }) => all.has(key)
+    return { selected: visible.find(({ key }) => key === active), selection: visible.filter(isSelected), isSelected }
   }, [picked, visible])
 
-  const open = (next: Source) => {
-    setSource(next)
-    setFilter('all')
+  // To be called before anything that can take photos out of the list.
+  const rememberList = () => {
+    if (selected) setPicked({ active: selected.key, keys: keysOf(selection), wasIn: keysOf(visible) })
   }
 
-  const select = (key: string, how: HowToSelect = 'only') => {
-    setPicked((current) => pick(showing(current, keysOf(visible)), key, keysOf(visible), how))
+  const list = (next: Source, filter: Filter) => {
+    setSource(next)
+    setFilter(filter)
+    // Its neighbours in another list don't matter in this one.
+    setPicked(({ active, keys }) => ({ active, keys }))
   }
+  const open = (next: Source) => list(next, 'all')
+
+  // What gets clicked is in sight already.
+  const select = useCallback((key: string, how: HowToSelect = 'only') => {
+    setReveal(undefined)
+    setPicked((current) => pick(showing(current, keysOf(visible)), key, keysOf(visible), how))
+  }, [visible])
 
   const selectAll = () => setPicked((current) => ({ ...showing(current, keysOf(visible)), keys: keysOf(visible) }))
+
+  // Goes `by` photos forward, or back if that's less than 0.
+  const move = (by: number, extend = false) => {
+    if (!selected) return
+    const { head } = picked
+    const next = step({ active: selected.key, keys: keysOf(selection), ...(head && isSelected({ key: head }) && { head }) }, keysOf(visible), by, extend)
+    setPicked(next)
+    setReveal({ key: next.head ?? next.active })
+  }
 
   // Everything the user does to photos goes through here, which is what makes it
   // possible to undo. Changes with the same `step` are undone together.
@@ -145,6 +169,7 @@ export function useLibrary(photos: Photo[]) {
   }
 
   const mark = (photos: Photo[], next: (current: Marks) => Partial<Marks>) => {
+    rememberList()
     change(({ marks }) => ({ marks: changeEach(marks, photos, NO_MARKS, next) }))
   }
 
@@ -168,6 +193,7 @@ export function useLibrary(photos: Photo[]) {
       if (shown.length === 0) open('all')
       const [active] = shown.length > 0 ? shown : keys
       setPicked({ active, keys })
+      setReveal({ key: active })
     } else if (isGone) {
       open('all')
     }
@@ -186,7 +212,8 @@ export function useLibrary(photos: Photo[]) {
   }
 
   const resetEdits = (photo: Photo) => {
-    edit([photo], () => ({ adjustments: NO_EDITS.adjustments, rotation: NO_EDITS.rotation, crop: NO_EDITS.crop }))
+    const { profile, ...look } = NO_EDITS
+    edit([photo], () => ({ ...look, straighten: undefined, place: undefined }))
   }
 
   const copyEdits = () => {
@@ -239,6 +266,7 @@ export function useLibrary(photos: Photo[]) {
 
   // Takes the photos out if all of them are in it, and otherwise adds the rest.
   const toggleInCollection = (photos: Photo[], name: string) => {
+    rememberList()
     change(({ collections }) => ({
       collections: collections.map((collection) => {
         if (collection.name !== name) return collection
@@ -257,6 +285,7 @@ export function useLibrary(photos: Photo[]) {
     if (!match) return
     if (!visible.includes(match)) open('all')
     setPicked({ active: match.key, keys: [match.key] })
+    setReveal({ key: match.key })
   }
 
   return {
@@ -264,10 +293,11 @@ export function useLibrary(photos: Photo[]) {
     hasSavedWork: [collections, presets, marks, edits].some((saved) => Object.keys(saved).length > 0),
     source, filter, sort, filtered, visible,
     // The photo on show, and everything that's selected, which includes it.
-    selected, selection,
+    selected, selection, isSelected, reveal,
     sharedMarks: () => sharedMarks(selection.map(marksOf)),
-    marksOf, editsOf, isEdited, photosIn, open, setFilter, setSort, select, selectAll, mark, edit, matchTurn, resetEdits,
+    marksOf, editsOf, isEdited, countIn, open, setFilter: (filter: Filter) => list(source, filter), setSort, select, selectAll, move, rememberList, mark, edit, matchTurn, resetEdits,
     copied, copyEdits, pasteEdits, pasteParts, setPasteParts, applyPreset, isApplied, saveAsPreset, deletePreset,
+    saveProblem,
     canUndo: history.past.length > 0, canRedo: history.future.length > 0,
     undo: () => travel(undo), redo: () => travel(redo),
     addKeywords, removeKeyword, createCollection, deleteCollection, areInCollection, toggleInCollection, search,

@@ -41,6 +41,27 @@ test('stopping finishes the current photo and leaves the rest', async () => {
   assert.deepEqual(result, { saved: 1, failed: [], stopped: true, progress: [0, 1] })
 })
 
+test('two at once start in order, and never more than two', async () => {
+  const log: string[] = []
+  const release: Record<string, () => void> = {}
+  const finished = exportAll(['a', 'b', 'c', 'd'], (photo) => {
+    log.push(photo)
+    return new Promise<void>((resolve, reject) => { release[photo] = () => photo === 'd' || photo === 'b' ? reject(photo) : resolve() })
+  }, { atOnce: 2, onProgress: () => {}, isStopped: () => false })
+  const then = () => new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(log, ['a', 'b'])
+  release.b()
+  await then()
+  assert.deepEqual(log, ['a', 'b', 'c'])
+  release.c()
+  await then()
+  release.d()
+  await then()
+  release.a()
+  // In the order of the photos, not the one they failed in.
+  assert.deepEqual(await finished, { saved: 2, failed: [{ photo: 'b', reason: 'b' }, { photo: 'd', reason: 'd' }], stopped: false })
+})
+
 test('stopping during the last photo leaves nothing out', async () => {
   assert.equal((await run(['a'], async () => {}, 1)).stopped, false)
 })
@@ -54,4 +75,9 @@ test('says how it went', () => {
   assert.equal(outcome(11, 1), "11 of 12 photos exported to Wedding. This one couldn't be exported:")
   assert.equal(outcome(0, 12), "None of the photos were exported to Wedding. These couldn't be exported:")
   assert.equal(outcome(0, 0, true), 'Stopped. None of the photos were exported to Wedding.')
+})
+
+test('one photo needs no counting', () => {
+  assert.equal(describeExport({ saved: 1, failed: [], stopped: false }, 1, 'Downloads'), 'Exported to Downloads.')
+  assert.equal(describeExport({ saved: 0, failed: new Array(1), stopped: false }, 1, 'Downloads'), "The photo couldn't be exported:")
 })
