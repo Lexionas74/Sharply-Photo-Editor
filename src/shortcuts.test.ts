@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { shortcutOf } from './shortcuts.ts'
+import { shortcutOf, sortingKeyOf } from './shortcuts.ts'
 
 const press = (key: string, keys: object = {}, isTyping = false) => shortcutOf({ key, ctrlKey: true, metaKey: false, shiftKey: false, altKey: false, ...keys }, isTyping)
 
@@ -36,4 +36,33 @@ test('while typing, the keys for editing text belong to the text', () => {
   assert.equal(press('z', { shiftKey: true }, true), undefined)
   assert.equal(press('k', {}, true), 'search')
   assert.equal(press('d', {}, true), 'develop')
+})
+
+const plain = (key: string, keys: object = {}, focus?: 'text' | 'slider') => sortingKeyOf({ key, code: '', ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, ...keys }, focus)
+
+test('arrow keys go through photos, and with Shift they select them', () => {
+  assert.deepEqual(plain('ArrowRight'), { does: 'move', to: 'right', extend: false })
+  assert.deepEqual(plain('ArrowUp', { shiftKey: true }), { does: 'move', to: 'up', extend: true })
+  assert.equal(plain('ArrowUp', { altKey: true }), undefined)
+  assert.equal(plain('ArrowUp', { ctrlKey: true }), undefined)
+})
+
+test('number keys rate photos', () => {
+  for (const stars of [0, 1, 2, 3, 4, 5]) assert.deepEqual(plain(String(stars)), { does: 'rate', stars })
+  assert.equal(plain('6'), undefined)
+  assert.equal(plain('Enter'), undefined)
+})
+
+test('number keys work on keyboards that type something else with them', () => {
+  assert.deepEqual(plain('&', { code: 'Digit1' }), { does: 'rate', stars: 1 })
+  assert.deepEqual(plain('1', { code: 'Digit1', shiftKey: true }), { does: 'rate', stars: 1 })
+  // Shift and 1 elsewhere.
+  assert.equal(plain('!', { code: 'Digit1', shiftKey: true }), undefined)
+})
+
+test('text boxes, menus and sliders keep the keys that they need', () => {
+  assert.equal(plain('3', {}, 'text'), undefined)
+  assert.equal(plain('ArrowLeft', {}, 'text'), undefined)
+  assert.equal(plain('ArrowLeft', {}, 'slider'), undefined)
+  assert.deepEqual(plain('3', {}, 'slider'), { does: 'rate', stars: 3 })
 })

@@ -83,3 +83,40 @@ test('there is always something to draw, even with no space', () => {
   const { pixels } = fitFrame({ width: 6000, height: 4000 }, { width: 0, height: 0 }, { zoom: 1, density: 1, detail: 1 })
   assert.deepEqual(pixels, { width: 1, height: 1 })
 })
+
+const placed = (framing: object) => frameOf({ rotation: 0, crop: 'original', ...framing }, 6000, 4000)
+
+test('a crop is taken from the place that was chosen, on whole pixels', () => {
+  const { width, height, corner } = placed({ crop: 'square', place: { x: .25, y: .5, scale: .5 } })
+  assert.deepEqual([width, height, ...corner], [2000, 2000, 500 / 6000, 1000 / 4000])
+})
+
+test('a place outside the photo is moved inside', () => {
+  assert.deepEqual(placed({ crop: 'square', place: { x: 0, y: 5, scale: .5 } }).corner, [0, .5])
+})
+
+test('straightening a photo crops off the empty corners', () => {
+  for (const [rotation, straighten] of [[0, 3], [90, -7], [180, 45], [270, .1]]) {
+    const { corner, across, down } = placed({ rotation, straighten })
+    for (const [right, below] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+      const point = [0, 1].map((axis) => corner[axis] + right * across[axis] + below * down[axis])
+      assert.ok(point.every((value) => value > -1e-9 && value < 1 + 1e-9), `${rotation} and ${straighten} shows ${point}`)
+    }
+  }
+})
+
+test('a photo is turned clockwise to straighten it', () => {
+  // So going right in the picture goes up in the photo.
+  const { across, down, width, height } = placed({ straighten: 10 })
+  assert.ok(Math.abs(across[0] * 6000 - width * Math.cos(Math.PI / 18)) < 1e-6)
+  assert.ok(Math.abs(across[1] * 4000 + width * Math.sin(Math.PI / 18)) < 1e-6)
+  assert.ok(Math.abs(down[0] * 6000 - height * Math.sin(Math.PI / 18)) < 1e-6)
+})
+
+test('straightening keeps the shape', () => {
+  for (const crop of ['original', 'square', 'portrait', 'wide']) {
+    const [straight, tilted] = [placed({ crop }), placed({ crop, straighten: 5 })]
+    assert.ok(tilted.width < straight.width)
+    assert.ok(Math.abs(tilted.width / tilted.height - straight.width / straight.height) < .001)
+  }
+})

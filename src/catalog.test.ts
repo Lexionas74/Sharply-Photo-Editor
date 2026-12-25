@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { changeEach, changedKeys, savePreset, sharedMarks, withLook, withPasted } from './catalog.ts'
+import { changeEach, changedKeys, savePreset, sharedMarks, withKeysOfToday, withLook, withPasted } from './catalog.ts'
 
 const NONE = { rating: 0, flagged: false }
 const [a, b] = [{ key: 'a' }, { key: 'b' }]
@@ -44,7 +44,7 @@ test('the marks of several photos are what they have in common', () => {
 })
 
 // Only as many sliders as it takes.
-const edits = (exposure: number, change: object = {}) => ({ adjustments: { exposure }, rotation: 0, crop: 'original', profile: 'auto', ...change }) as any
+const edits = (exposure: number, change: object = {}) => ({ adjustments: { exposure }, rotation: 0, straighten: undefined, crop: 'original', place: undefined, profile: 'auto', ...change }) as any
 const copied = { edits: edits(40, { rotation: 90, crop: 'square', profile: 'leica', turn: 90 }), isRaw: true }
 
 test('pasting leaves out crop and rotation', () => {
@@ -55,6 +55,24 @@ test('crop and rotation can each be pasted too', () => {
   const target = edits(5, { rotation: 180, crop: 'wide' })
   assert.deepEqual(withPasted(target, copied, { crop: true, rotation: false }, true), edits(40, { rotation: 180, crop: 'square', profile: 'leica' }))
   assert.deepEqual(withPasted(target, copied, { crop: false, rotation: true }, true), edits(40, { rotation: 90, crop: 'wide', profile: 'leica' }))
+})
+
+test('a crop is pasted with its place, and a rotation with its angle', () => {
+  const place = { x: .3, y: .4, scale: .5 }
+  const from = { edits: edits(1, { crop: 'wide', place, rotation: 90, straighten: 2.5 }), isRaw: false }
+  const pasted = (crop: boolean, rotation: boolean) => withPasted(edits(2, { crop: 'square', straighten: -1 }), from, { crop, rotation }, false)
+  assert.deepEqual(pasted(true, false), edits(1, { crop: 'wide', place, straighten: -1 }))
+  assert.deepEqual(pasted(false, true), edits(1, { crop: 'square', rotation: 90, straighten: 2.5 }))
+})
+
+test('work that was saved under older names of photos is found', () => {
+  const before = { marks: { 'a|b.jpg|7|1700000000123': 1, 'c.jpg|8|1700000000000': 2 }, edits: { 'old.jpg|9|-1500': 3 }, collections: [{ name: 'x', photoKeys: ['c.jpg|8|1700000000999', 'c.jpg|8|1700000000000'] }], presets: [] }
+  assert.deepEqual(withKeysOfToday(before), {
+    marks: { 'a|b.jpg|7|1700000000000': 1, 'c.jpg|8|1700000000000': 2 },
+    edits: { 'old.jpg|9|-2000': 3 },
+    collections: [{ name: 'x', photoKeys: ['c.jpg|8|1700000000000'] }],
+    presets: [],
+  })
 })
 
 test('how far Sharply turned the copied photo is not pasted', () => {

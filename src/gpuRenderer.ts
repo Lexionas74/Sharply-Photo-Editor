@@ -235,7 +235,7 @@ export function createGpuRenderer(): Renderer | undefined {
   // Everything but the vignette, which costs nothing to do while showing it.
   function work(look: Look, { pixels, width, height }: Picture, level: number): Finished {
     const { vignette, ...adjustments } = look.adjustments
-    const key = JSON.stringify([adjustments, look.rotation, look.crop])
+    const key = JSON.stringify([adjustments, look.rotation, look.crop, look.straighten, look.place])
     if (finished?.key === key && finished.level <= level) {
       finished.target.lastUsed = frames
       return finished

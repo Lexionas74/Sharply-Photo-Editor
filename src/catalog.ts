@@ -23,6 +23,20 @@ export function changeEach<Entry extends object, Item extends { key: string }>(r
   return Object.keys(changed).length > 0 ? { ...record, ...changed } : record
 }
 
+// Photos used to be known by the thousandth of a second that they were changed
+// in, where the browser engine told. Now it's always the whole second.
+const wholeSeconds = (key: string) => key.replace(/\|(-?\d+)$/, (_, time) => `|${Math.floor(Number(time) / 1000) * 1000}`)
+
+export function withKeysOfToday<Saved extends { marks: Record<string, unknown>; edits: Record<string, unknown>; collections: { photoKeys: string[] }[] }>(saved: Saved): Saved {
+  const renamed = <Entry>(record: Record<string, Entry>) => Object.fromEntries(Object.entries(record).map(([key, entry]) => [wholeSeconds(key), entry]))
+  return {
+    ...saved,
+    marks: renamed(saved.marks),
+    edits: renamed(saved.edits),
+    collections: saved.collections.map((collection) => ({ ...collection, photoKeys: [...new Set(collection.photoKeys.map(wholeSeconds))] })),
+  }
+}
+
 export function changedKeys(before: Record<string, unknown>, after: Record<string, unknown>): string[] {
   return Object.keys({ ...before, ...after }).filter((key) => before[key] !== after[key])
 }
@@ -43,11 +57,14 @@ export function withLook(edits: Edits, { adjustments, profile }: StyleOnly, isRa
 
 export const styleOf = ({ edits, isRaw }: Copied): StyleOnly => ({ adjustments: edits.adjustments, ...(isRaw && { profile: edits.profile }) })
 
+const cropOf = ({ crop, place }: Edits) => ({ crop, place })
+const rotationOf = ({ rotation, straighten }: Edits) => ({ rotation, straighten })
+
 export function withPasted(edits: Edits, copied: Copied, parts: PasteParts, isRaw: boolean): Edits {
   return {
     ...withLook(edits, styleOf(copied), isRaw),
-    crop: parts.crop ? copied.edits.crop : edits.crop,
-    rotation: parts.rotation ? copied.edits.rotation : edits.rotation,
+    ...cropOf(parts.crop ? copied.edits : edits),
+    ...rotationOf(parts.rotation ? copied.edits : edits),
   }
 }
 
