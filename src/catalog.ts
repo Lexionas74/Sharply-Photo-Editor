@@ -13,11 +13,11 @@ export const sameText = (a: string, b: string) => a.toLowerCase() === b.toLowerC
 // Changes what is saved about each of the photos. Gives back the same record if
 // that makes no difference, so there's nothing to undo. `stamp` adds to those
 // that did change.
-export function changeEach<Entry extends object, Item extends { key: string }>(record: Record<string, Entry>, photos: Item[], none: Entry, change: (current: Entry) => Partial<Entry>, stamp?: (photo: Item) => object): Record<string, Entry> {
+export function changeEach<Entry extends object, Item extends { key: string }>(record: Record<string, Entry>, photos: Item[], none: Entry, change: (current: Entry, photo: Item) => Partial<Entry>, stamp?: (photo: Item) => object): Record<string, Entry> {
   const changed: Record<string, Entry> = {}
   for (const photo of photos) {
     const current = record[photo.key] ?? none
-    const next = { ...current, ...change(current) }
+    const next = { ...current, ...change(current, photo) }
     if (JSON.stringify(next) !== JSON.stringify(current)) changed[photo.key] = { ...next, ...stamp?.(photo) }
   }
   return Object.keys(changed).length > 0 ? { ...record, ...changed } : record

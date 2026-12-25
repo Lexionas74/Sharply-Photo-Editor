@@ -5,6 +5,9 @@ export type Selection = { active: string; keys: string[] }
 // A click, a Ctrl-click and a Shift-click.
 export type HowToSelect = 'only' | 'toggle' | 'range'
 
+export const howToSelect = ({ ctrlKey, metaKey, shiftKey }: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): HowToSelect =>
+  shiftKey ? 'range' : ctrlKey || metaKey ? 'toggle' : 'only'
+
 const only = (key: string): Selection => ({ active: key, keys: [key] })
 
 export function pick({ active, keys }: Selection, key: string, visible: string[], how: HowToSelect): Selection {

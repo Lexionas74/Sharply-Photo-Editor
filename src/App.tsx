@@ -1,20 +1,30 @@
 import { ChangeEvent, DragEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { Adjustments, initialAdjustments } from './imageAdjustments'
 import { AdjustmentSlider } from './AdjustmentSlider'
-import { background, startBackground } from './background'
+import { background } from './background'
+import { EditTools, type EditActions } from './EditTools'
+import { reasonOf } from './exportAll'
+import { ExportNotice } from './ExportNotice'
 import { Header } from './Header'
 import { UpdateCard } from './UpdateCard'
 import { useUpdates } from './useUpdates'
 import { LibraryView } from './LibraryView'
 import { CameraProfileKey, Edits, Photo, photoKey, useLibrary } from './library'
-import { developPreview, pictureToEdit, pictureToExport } from './photoFiles'
+import { developPreview, pictureToEdit } from './photoFiles'
 import { PhotoStage } from './PhotoStage'
+import { isUnedited } from './renderPhoto'
+import { howToSelect } from './selection'
+import { shortcutOf, type Shortcut } from './shortcuts'
+import { Toast, type Message } from './Toast'
+import { useExport } from './useExport'
+import { useProfiles } from './useProfiles'
 import { Check, ChevronRight, Download, ImagePlus, Minus, Plus, RotateCcw, RotateCw, Upload } from 'lucide-react'
 
 const RAW_EXTENSIONS = ['cr1', 'cr2', 'cr3', 'crw', 'nef', 'nrw', 'arw', 'srf', 'sr2', 'dng']
 
 const isRaw = (file: File) => RAW_EXTENSIONS.includes(file.name.split('.').pop()?.toLowerCase() ?? '')
-const reasonOf = (error: unknown) => error instanceof Error ? error.message : String(error)
+const isTextBox = (target: EventTarget | null) => target instanceof HTMLInputElement && ['text', 'search'].includes(target.type)
+const countOf = (photos: Photo[]) => `${photos.length} photos`
 
 function App() {
   const [photos, setPhotos] = useState<Photo[]>([])
@@ -27,8 +37,7 @@ function App() {
   const [importError, setImportError] = useState('')
   const [importStatus, setImportStatus] = useState('')
   const [importNote, setImportNote] = useState('')
-  const [isExporting, setIsExporting] = useState(false)
-  const [exportError, setExportError] = useState('')
+  const [message, setMessage] = useState<Message>()
   const [openError, setOpenError] = useState('')
   const fileInputRef = useRef<HTMLInputElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
@@ -36,36 +45,92 @@ function App() {
   const importedKeys = useRef(new Set<string>())
   const batch = useRef(0)
   const importing = useRef(Promise.resolve())
-  const { selected: selectedPhoto, visible } = library
+  const { selected: selectedPhoto, selection, visible } = library
   const edits = library.editsOf(selectedPhoto?.key ?? '')
   const canDevelop = selectedPhoto !== undefined
+  const exporting = useExport()
   const updates = useUpdates()
 
   // Stays the same while a slider moves, or hundreds of photos would be gone
   // over at every step.
   const filmstrip = useMemo(() => visible.map((photo) => (
-    <button className="film-thumb" aria-pressed={photo === selectedPhoto} key={photo.key} onClick={() => { library.select(photo.key); setShowBefore(false) }}>
+    <button className="film-thumb" aria-pressed={selection.includes(photo)} aria-current={photo === selectedPhoto ? 'true' : undefined} key={photo.key} onClick={(event) => { library.select(photo.key, howToSelect(event)); setShowBefore(false) }}>
       <img src={photo.thumbnail} alt={photo.title} />
     </button>
-  )), [visible, selectedPhoto])
+  )), [visible, selectedPhoto, selection])
 
   useEffect(() => () => photoUrls.current.forEach((url) => URL.revokeObjectURL(url)), [])
 
+  const say = (text: string) => setMessage({ text })
+
+  // Thumbnails don't show edits, so these say what they did.
+  const actions: EditActions & Record<'undo' | 'redo', () => void> = {
+    copy: () => {
+      if (!selectedPhoto) return
+      library.copyEdits()
+      say(isUnedited(edits) && edits.profile === 'auto'
+        ? `${selectedPhoto.title} has no edits. Pasting this clears the look of other photos.`
+        : `Copied the edits of ${selectedPhoto.title}.`)
+    },
+    paste: () => {
+      if (!selectedPhoto) return
+      if (!library.copied) return say('Copy the edits of a photo first.')
+      library.pasteEdits()
+      say(selection.length > 1 ? `Pasted the edits to ${countOf(selection)}. Ctrl Z takes that back.` : `Pasted the edits to ${selectedPhoto.title}.`)
+    },
+    applyPreset: (preset) => {
+      library.applyPreset(preset)
+      say(selection.length > 1 ? `Applied ${preset.name} to ${countOf(selection)}. Ctrl Z takes that back.` : `Applied ${preset.name}.`)
+    },
+    savePreset: (name) => {
+      library.saveAsPreset(name)
+      say(`Saved ${name}.`)
+    },
+    undo: () => {
+      const changed = library.undo()
+      if (changed > 1) say(`Undone on ${changed} photos.`)
+    },
+    redo: () => {
+      const changed = library.redo()
+      if (changed > 1) say(`Done again on ${changed} photos.`)
+    },
+  }
+
+  const runShortcut: Record<Shortcut, () => void> = {
+    ...actions,
+    search: () => searchRef.current?.focus(),
+    develop: () => { if (canDevelop) setView('edit') },
+    selectAll: library.selectAll,
+  }
+  const latest = useRef(runShortcut)
+  latest.current = runShortcut
+
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent) => {
-      if (!event.ctrlKey && !event.metaKey) return
-      const key = event.key.toLowerCase()
-      if (key === 'k') {
-        event.preventDefault()
-        searchRef.current?.focus()
-      } else if (key === 'd' && canDevelop) {
-        event.preventDefault()
-        setView('edit')
-      }
+      const shortcut = shortcutOf(event, isTextBox(event.target))
+      // Photos stay as they are while something is open in front of them.
+      if (!shortcut || document.querySelector('dialog[open]')) return
+      event.preventDefault()
+      latest.current[shortcut]()
     }
     window.addEventListener('keydown', handleShortcut)
     return () => window.removeEventListener('keydown', handleShortcut)
-  }, [canDevelop])
+  }, [])
+
+  const developAgain = async ({ key, file, title, thumbnail: oldThumbnail }: Photo, profile: CameraProfileKey) => {
+    try {
+      const { picture, ...details } = await developPreview(file, key, profile)
+      const thumbnail = URL.createObjectURL((await background.ask('thumbnail', picture)).thumbnail)
+      setPhotos((current) => current.map((photo) => photo.key === key ? { ...photo, ...details, developedAs: profile, thumbnail } : photo))
+      URL.revokeObjectURL(oldThumbnail)
+      photoUrls.current = [...photoUrls.current.filter((url) => url !== oldThumbnail), thumbnail]
+    } catch (error) {
+      addImportError(`Could not apply the camera profile to ${title}: ${reasonOf(error)}`)
+    }
+  }
+  const profilesLeft = useProfiles({ photos, selected: selectedPhoto, profileOf: (key) => library.editsOf(key).profile, develop: developAgain })
+
+  const addImportError = (problem: string) => setImportError((current) => current ? `${current} | ${problem}` : problem)
 
   const importFiles = async (files: File[]) => {
     setImportError('')
@@ -81,7 +146,8 @@ function App() {
     for (const file of candidates) {
       const key = photoKey(file)
       try {
-        const raw = isRaw(file) ? await developPreview(file, key, library.editsOf(key).profile) : undefined
+        const { profile } = library.editsOf(key)
+        const raw = isRaw(file) ? await developPreview(file, key, profile) : undefined
         const { thumbnail, width, height } = await background.ask('thumbnail', raw?.picture ?? file)
         const importedPhoto: Photo = {
           key,
@@ -97,6 +163,7 @@ function App() {
           cameraMake: raw?.cameraMake,
           cameraModel: raw?.cameraModel,
           profile: raw?.profile,
+          developedAs: raw && profile,
           turn: raw?.turn,
         }
         photoUrls.current.push(importedPhoto.thumbnail)
@@ -111,8 +178,7 @@ function App() {
         }
         importedCount += 1
       } catch (error) {
-        const problem = `Could not import ${file.name}: ${reasonOf(error)}`
-        setImportError((current) => current ? `${current} | ${problem}` : problem)
+        addImportError(`Could not import ${file.name}: ${reasonOf(error)}`)
       } finally {
         completed += 1
         showProgress()
@@ -127,26 +193,6 @@ function App() {
     importing.current = importing.current.then(() => importFiles(files))
   }
 
-  const changeCameraProfile = async (nextProfile: CameraProfileKey) => {
-    if (!selectedPhoto) return
-    library.edit(selectedPhoto, () => ({ profile: nextProfile }))
-    setImportError('')
-    setImportStatus(`Applying ${nextProfile === 'auto' ? 'camera' : nextProfile} profile...`)
-    try {
-      const { picture, ...details } = await developPreview(selectedPhoto.file, selectedPhoto.key, nextProfile)
-      const thumbnail = URL.createObjectURL((await background.ask('thumbnail', picture)).thumbnail)
-      photoUrls.current.push(thumbnail)
-      setPhotos((current) => current.map((photo) => photo.key === selectedPhoto.key ? { ...photo, ...details, thumbnail } : photo))
-      URL.revokeObjectURL(selectedPhoto.thumbnail)
-      photoUrls.current = photoUrls.current.filter((url) => url !== selectedPhoto.thumbnail)
-    } catch (error) {
-      library.edit(selectedPhoto, () => ({ profile: edits.profile }))
-      setImportError(`Could not apply camera profile: ${reasonOf(error)}`)
-    } finally {
-      setImportStatus('')
-    }
-  }
-
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     queueImport(Array.from(event.target.files ?? []))
     event.target.value = ''
@@ -158,8 +204,8 @@ function App() {
     queueImport(Array.from(event.dataTransfer.files))
   }
 
-  const editSelected = (change: (current: Edits) => Partial<Edits>) => {
-    if (selectedPhoto) library.edit(selectedPhoto, change)
+  const editSelected = (change: (current: Edits) => Partial<Edits>, step?: object) => {
+    if (selectedPhoto) library.edit([selectedPhoto], change, step)
   }
 
   const toggleFullscreen = async () => {
@@ -172,51 +218,36 @@ function App() {
     setIsFullscreen(true)
   }
 
-  const exportPhoto = async () => {
-    if (!selectedPhoto) return
-    const { title, width } = selectedPhoto
-    setExportError('')
-    setIsExporting(true)
-    try {
-      const jpeg = await startBackground().ask('exportJpeg', await pictureToExport(selectedPhoto, edits.profile), edits, width)
-      const link = document.createElement('a')
-      link.download = `${title}-sharply.jpg`
-      link.href = URL.createObjectURL(jpeg)
-      link.click()
-      // Saving it starts a moment later, and needs the address until then.
-      window.setTimeout(() => URL.revokeObjectURL(link.href), 60_000)
-    } catch (error) {
-      setExportError(`Could not export ${title}: ${reasonOf(error)}`)
-    } finally {
-      setIsExporting(false)
-    }
-  }
+  const exportSelection = () => void exporting.start(selection, library.editsOf)
+  const exportLabel = exporting.isBusy ? 'Exporting...' : selection.length > 1 ? `Export ${selection.length}` : 'Export'
 
   const openFilePicker = () => fileInputRef.current?.click()
   const isDeveloping = view === 'edit' && selectedPhoto !== undefined
 
   const sliders = (items: readonly (readonly [keyof Adjustments, string])[], min?: number) => items.map(([name, label]) => (
-    <AdjustmentSlider key={name} label={label} min={min} value={edits.adjustments[name]} onChange={(value) => editSelected((current) => ({ adjustments: { ...current.adjustments, [name]: value } }))} />
+    <AdjustmentSlider key={name} label={label} min={min} value={edits.adjustments[name]} onChange={(value, step) => editSelected((current) => ({ adjustments: { ...current.adjustments, [name]: value } }), step)} />
   ))
 
   const header = (
     <>
-      <Header view={isDeveloping ? 'edit' : 'library'} canDevelop={canDevelop} isFullscreen={isFullscreen} searchRef={searchRef} updates={updates} onNavigate={setView} onSearch={library.search} onToggleFullscreen={() => void toggleFullscreen()}>
+      <Header view={isDeveloping ? 'edit' : 'library'} canDevelop={canDevelop} isFullscreen={isFullscreen} searchRef={searchRef} updates={updates} canUndo={library.canUndo} canRedo={library.canRedo} onUndo={actions.undo} onRedo={actions.redo} onNavigate={setView} onSearch={library.search} onToggleFullscreen={() => void toggleFullscreen()}>
         {isDeveloping
           ? <button className="button primary small" onClick={() => setView('library')}><Check size={16} /> Done</button>
           : <button className="button primary small" disabled={Boolean(importStatus)} onClick={openFilePicker}><ImagePlus size={16} /> {importStatus ? 'Importing...' : 'Import photos'}</button>}
       </Header>
       <input ref={fileInputRef} className="file-input" type="file" accept={['image/*', ...RAW_EXTENSIONS.map((extension) => `.${extension}`)].join(',')} multiple onChange={handleFileChange} />
       <UpdateCard updates={updates} hasPhotos={photos.length > 0} />
+      <Toast message={message} onDone={() => setMessage(undefined)} />
     </>
   )
 
   const messages = (
     <>
       {importStatus && <div className="notice" role="status">{importStatus}</div>}
+      {profilesLeft > 0 && <div className="notice" role="status">{profilesLeft > 1 ? `Applying the camera profile to ${profilesLeft} photos...` : 'Applying the camera profile...'}</div>}
       {importNote && <div className="notice" role="status">{importNote}</div>}
       {importError && <div className="notice error" role="alert">{importError}</div>}
-      {exportError && <div className="notice error" role="alert">{exportError}</div>}
+      <ExportNotice exporting={exporting} />
     </>
   )
 
@@ -266,8 +297,9 @@ function App() {
           <div className="panel-head">
             <span className="field-label">Controls</span>
             <button className="button outline small" onClick={() => library.resetEdits(selectedPhoto)}><RotateCcw size={16} /> Reset</button>
-            <button className="button primary small" disabled={isExporting} onClick={() => void exportPhoto()}><Download size={16} /> {isExporting ? 'Exporting...' : 'Export'}</button>
+            <button className="button primary small" disabled={exporting.isBusy} onClick={exportSelection}><Download size={16} /> {exportLabel}</button>
           </div>
+          <EditTools library={library} actions={actions} />
           <section>
             <h2>Tone</h2>
             {sliders([['exposure', 'Exposure'], ['contrast', 'Contrast'], ['highlights', 'Highlights'], ['shadows', 'Shadows'], ['whites', 'Whites'], ['blacks', 'Blacks']])}
@@ -278,7 +310,7 @@ function App() {
               <label className="profile">
                 <span className="field-label">Camera profile</span>
                 <span className="field-label" title={selectedPhoto.profile}>{selectedPhoto.profile?.replace(' Camera Color', '') ?? 'Embedded'}</span>
-                <select value={edits.profile} disabled={Boolean(importStatus)} onChange={(event) => void changeCameraProfile(event.target.value as CameraProfileKey)}>
+                <select value={edits.profile} disabled={Boolean(importStatus)} onChange={(event) => editSelected(() => ({ profile: event.target.value as CameraProfileKey }))}>
                   <option value="auto">Auto (camera)</option>
                   <option value="canon">Canon Camera Color</option>
                   <option value="nikon">Nikon Camera Color</option>
@@ -345,7 +377,7 @@ function App() {
     )
   }
 
-  return <LibraryView library={library} header={header} messages={messages} isDragging={isDragging} dropTarget={dropTarget} onDevelop={() => setView('edit')} isExporting={isExporting} onExport={() => void exportPhoto()} />
+  return <LibraryView library={library} header={header} messages={messages} isDragging={isDragging} dropTarget={dropTarget} onDevelop={() => setView('edit')} actions={actions} isExporting={exporting.isBusy} exportLabel={exportLabel} onExport={exportSelection} />
 }
 
 export default App
