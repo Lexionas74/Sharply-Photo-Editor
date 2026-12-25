@@ -3,7 +3,7 @@
 Each version's list is published with its release. The first four lines are
 shown inside the app, so they come first and stay short.
 
-## 0.5.0
+## 0.4.1
 
 - Edit a whole shoot: copy one photo's edits and paste them to as many others as you like.
 - Undo and redo everything you do to your photos, with Ctrl Z and Ctrl Shift Z.

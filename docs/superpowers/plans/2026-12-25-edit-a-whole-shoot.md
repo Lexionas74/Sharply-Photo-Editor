@@ -16,7 +16,7 @@
 - Moving a slider must not re-render the filmstrip or go over all photos to draw them.
 - What is stored under `sharply-catalog` stays readable by 0.4.0: only a `presets` list is added.
 - Files are never replaced. The page never handles a path.
-- The version lives only in `src-tauri/Cargo.toml` and becomes `0.5.0`.
+- The version lives only in `src-tauri/Cargo.toml` and becomes `0.4.1`.
 
 ## Review Focus
 
@@ -78,6 +78,6 @@
 
 ### Task 5: The real app
 
-- [ ] Version 0.5.0, `CHANGELOG.md`, rebuild `dist/`. Commit.
+- [ ] Version 0.4.1, `CHANGELOG.md`, rebuild `dist/`. Commit.
 - [ ] Build the .deb on Ubuntu 22.04. In the installed app: import the sample RAW files, copy, paste, undo, redo, export them all to a folder, and compare the files with a single export.
 - [ ] Open a catalog saved by 0.4.0 and find everything still there.

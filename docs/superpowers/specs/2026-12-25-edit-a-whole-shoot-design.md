@@ -84,4 +84,4 @@ finishes the current photo. Edits made after pressing Export aren't included.
 - The folder window is Tauri's official one, `tauri-plugin-dialog`. It's used
   from Rust only. The page never sees or sends a path, only a file name.
 - Version 2.7 of it, the last line that supports Tauri 2.11.
-- This becomes version 0.5.0.
+- This becomes version 0.4.1.
