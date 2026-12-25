@@ -88,7 +88,8 @@ usual meaning, except that a slider has no use for digits.
 
 - The three ways of drawing a photo (window, graphics chip, native) are held
   together by tests.
-- Full-size developing in strips gives exactly the pixels it gave before.
+- Full-size developing in strips gives the pixels it gave before: a few colour
+  values in a million may be one step out of 255 off.
 - Edits, ratings and collections of 0.4.0 and 0.4.1 are intact.
 
 ## Not in this version
