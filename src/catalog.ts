@@ -1,4 +1,4 @@
-import type { Adjustments } from './imageAdjustments'
+import { initialAdjustments, type Adjustments } from './imageAdjustments.ts'
 import type { CameraProfileKey, Edits, Marks } from './library'
 
 // How a photo looks, without how it is framed. `profile` is only there if it
@@ -36,6 +36,11 @@ export function withKeysOfToday<Saved extends { marks: Record<string, unknown>; 
     collections: saved.collections.map((collection) => ({ ...collection, photoKeys: [...new Set(collection.photoKeys.map(wholeSeconds))] })),
   }
 }
+
+// There's only so much room to save in, and most sliders are at 0.
+export const packed = (catalog: object) => JSON.stringify(catalog, (name, value) => name === 'adjustments' ? Object.fromEntries(Object.entries(value).filter(([, amount]) => amount !== 0)) : value)
+
+export const unpacked = <Entry extends StyleOnly>(entry: Entry): Entry => ({ ...entry, adjustments: { ...initialAdjustments, ...entry.adjustments } })
 
 export function changedKeys(before: Record<string, unknown>, after: Record<string, unknown>): string[] {
   return Object.keys({ ...before, ...after }).filter((key) => before[key] !== after[key])

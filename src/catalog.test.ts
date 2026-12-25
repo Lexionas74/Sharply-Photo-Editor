@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { changeEach, changedKeys, savePreset, sharedMarks, withKeysOfToday, withLook, withPasted } from './catalog.ts'
+import { changeEach, changedKeys, packed, savePreset, sharedMarks, unpacked, withKeysOfToday, withLook, withPasted } from './catalog.ts'
+import { initialAdjustments } from './imageAdjustments.ts'
 
 const NONE = { rating: 0, flagged: false }
 const [a, b] = [{ key: 'a' }, { key: 'b' }]
@@ -73,6 +74,19 @@ test('work that was saved under older names of photos is found', () => {
     collections: [{ name: 'x', photoKeys: ['c.jpg|8|1700000000000'] }],
     presets: [],
   })
+})
+
+test('sliders at 0 take no room, and come back in the same order', () => {
+  const photo = edits(0, { adjustments: { ...initialAdjustments, exposure: 5 } })
+  const matte = { name: 'Matte', adjustments: { ...initialAdjustments, vignette: 9 } }
+  const text = packed({ edits: { photo }, presets: [matte] })
+  assert.match(text, /"adjustments":\{"exposure":5\}/)
+  assert.match(text, /"adjustments":\{"vignette":9\}/)
+  const saved = JSON.parse(text)
+  assert.equal(JSON.stringify(unpacked(saved.edits.photo)), JSON.stringify(photo))
+  assert.equal(JSON.stringify(unpacked(saved.presets[0])), JSON.stringify(matte))
+  // The way it was saved before version 0.4.2.
+  assert.equal(JSON.stringify(unpacked(JSON.parse(JSON.stringify(photo)))), JSON.stringify(photo))
 })
 
 test('how far Sharply turned the copied photo is not pasted', () => {

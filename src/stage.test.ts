@@ -153,6 +153,20 @@ describeInBrowser('the photo in Develop', setUp, (run) => {
     assert.deepEqual(result, [0, [600, 400]])
   })
 
+  test('the picture is still there for a window that repaints later', async () => {
+    const shade = await run(async () => {
+      const { open, photo, pause } = (window as any).bench
+      const { show, drawn, canvas } = open()
+      show(await photo('a', 100))
+      await drawn(100)
+      await pause(200)
+      const copy = document.createElement('canvas').getContext('2d')!
+      copy.drawImage(canvas(), 0, 0)
+      return copy.getImageData(5, 5, 1, 1).data[0]
+    })
+    assert.equal(shade, 100)
+  })
+
   test('an edit shows without reading the photo again', async () => {
     const opened = await run(async () => {
       const { bench } = window as any

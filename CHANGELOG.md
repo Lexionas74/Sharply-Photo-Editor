@@ -3,6 +3,17 @@
 Each version's list is published with its release. The first four lines are
 shown inside the app, so they come first and stay short.
 
+## 0.4.2
+
+- Your library stays: photos are still there when you open Sharply again.
+- Sort photos with the keyboard: arrow keys go through them, and 1 to 5 rate them.
+- Move and resize the crop, pick any shape, and straighten a tilted horizon.
+- Export with a size, quality, watermark, camera details and copyright of your choice.
+- Drop whole folders into Sharply, and keep working while photos are imported.
+- Thousands of photos scroll and select without delay.
+- Opening and exporting RAW photos takes about half the time, and exporting needs half the memory.
+- Photos no longer turn black on computers that draw the window without a graphics chip.
+
 ## 0.4.1
 
 - Edit a whole shoot: copy one photo's edits and paste them to as many others as you like.

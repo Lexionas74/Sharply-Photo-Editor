@@ -3811,11 +3811,12 @@ dependencies = [
 
 [[package]]
 name = "sharply"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "fast_image_resize",
  "image",
  "jpeg-encoder",
+ "libc",
  "log",
  "moxcms",
  "open",

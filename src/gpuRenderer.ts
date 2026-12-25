@@ -144,7 +144,9 @@ const blurUniforms = ({ centre, taps }: Blur): Uniforms => ({
 // Returns nothing when the graphics chip or its driver can't do this.
 export function createGpuRenderer(): Renderer | undefined {
   const canvas = document.createElement('canvas')
-  const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false })
+  // The picture has to stay. Browser engines that draw the window without a
+  // graphics chip read it again whenever they repaint, and would find it black.
+  const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, preserveDrawingBuffer: true })
   if (!gl || gl.getParameter(gl.MAX_TEXTURE_SIZE) < 4096) return undefined
 
   function build(fragmentShader: string) {

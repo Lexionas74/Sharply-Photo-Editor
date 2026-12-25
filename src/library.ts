@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { changeEach, changedKeys, sameText, savePreset, sharedMarks, styleOf, withKeysOfToday, withLook, withPasted, type Copied, type PasteParts, type Preset } from './catalog'
+import { changeEach, changedKeys, packed, sameText, savePreset, sharedMarks, styleOf, unpacked, withKeysOfToday, withLook, withPasted, type Copied, type PasteParts, type Preset } from './catalog'
 import { amend, record, redo, startHistory, undo } from './history'
 import { initialAdjustments } from './imageAdjustments'
 import { reasonOf } from './exportAll'
@@ -37,7 +37,8 @@ const NO_EDITS: Edits = { adjustments: initialAdjustments, rotation: 0, crop: 'o
 function loadCatalog(): Catalog {
   const empty: Catalog = { marks: {}, edits: {}, collections: [], presets: [] }
   try {
-    return withKeysOfToday({ ...empty, ...JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') })
+    const saved = withKeysOfToday<Catalog>({ ...empty, ...JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') })
+    return { ...saved, edits: Object.fromEntries(Object.entries(saved.edits).map(([key, edits]) => [key, unpacked(edits)])), presets: saved.presets.map(unpacked) }
   } catch {
     return empty
   }
@@ -47,7 +48,7 @@ function loadCatalog(): Catalog {
 let onSaved = (_problem?: string) => {}
 const saving = saveSoon((catalog: Catalog) => {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(catalog))
+    localStorage.setItem(STORAGE_KEY, packed(catalog))
     onSaved()
   } catch (error) {
     onSaved(reasonOf(error))

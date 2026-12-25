@@ -14,6 +14,13 @@ use library::Library;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+  // Every photo takes up a few hundred megabytes for a moment. Linux would keep
+  // most of that for Sharply once it's done, unless large pieces are kept apart.
+  #[cfg(all(target_os = "linux", target_env = "gnu"))]
+  unsafe {
+    libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
+  }
+
   // Work on photos leaves one processor core to the window and other apps.
   let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
   let _ = rayon::ThreadPoolBuilder::new().num_threads(cores.saturating_sub(1).max(1)).build_global();
