@@ -3,70 +3,65 @@ import { test } from 'node:test'
 import { describeInBrowser } from '../tests/page.ts'
 
 // Runs in the page, before the tests. Stands in for the other half of the app,
-// `decode_raw` in src-tauri/src/lib.rs.
+// src-tauri/src/library.rs.
 async function setUp() {
-  const { developPreview, pictureToEdit, pictureToExport } = await import(`/photoFiles`)
   const calls: unknown[] = []
   Object.assign(window, {
     __TAURI_INTERNALS__: {
-      invoke: async (command: string, file: unknown, { headers }: { headers: Record<string, string> }) => {
-        calls.push([command, file instanceof ArrayBuffer ? [...new Uint8Array(file)] : 'not bytes', headers])
-        const details = new TextEncoder().encode(JSON.stringify({ cameraMake: 'Canon', cameraModel: 'EOS R50 – “mine”'.repeat(20), profile: headers.profile, turn: 90 }))
-        const reply = new Uint8Array(4 + details.length + 3)
-        new DataView(reply.buffer).setUint32(0, details.length, true)
-        reply.set(details, 4)
-        reply.set([137, 80, 255], 4 + details.length)
-        return reply.buffer
+      convertFileSrc: (path: string, protocol: string) => `${protocol}://localhost/${path}`,
+      invoke: async (command: string, input: unknown) => {
+        calls.push([command, input])
+        if (command === 'open_photo') return new Uint8Array([1, 2, 255]).buffer
+        return (window as any).reply
       },
     },
   })
-  const photo = (kind: string, key: string) => ({ kind, key, file: new File([new Uint8Array([1, 2, 255])], key) })
-  Object.assign(window, { bench: { developPreview, pictureToEdit, pictureToExport, photo, calls } })
+  Object.assign(window, { bench: { ...await import(`/photoFiles`), calls } })
 }
 
+const saved = { key: 'k', path: '/home/zoë/a.b/DSC 1.final.NEF', kind: 'RAW', cameraMake: 'Nikon', id: 'abc', developedAs: 'auto' }
+
 describeInBrowser('reading photo files', setUp, (run) => {
-  test('a RAW file is developed, and comes with the camera it is from', async () => {
+  const photoOf = (photo: object) => run((photo) => (window as any).bench.photoOf(photo), photo)
+
+  test('a photo gets its names from where it is', async () => {
+    const { fileName, title, folder, location, thumbnail } = await photoOf(saved)
+    assert.deepEqual([fileName, title, folder], ['DSC 1.final.NEF', 'DSC 1.final', '/home/zoë/a.b'])
+    assert.equal(location, 'Nikon RAW import')
+    assert.equal(thumbnail, 'thumbnail://localhost/abc?auto')
+  })
+
+  test('paths can be from Windows, and names can have a backslash elsewhere', async () => {
+    const windows = await photoOf({ ...saved, path: 'C:\\Photos\\one.jpg', kind: 'JPG' })
+    assert.deepEqual([windows.fileName, windows.folder, windows.location], ['one.jpg', 'C:\\Photos', 'Imported photo'])
+    const odd = await photoOf({ ...saved, path: '/home/a\\b.jpg' })
+    assert.deepEqual([odd.fileName, odd.folder], ['a\\b.jpg', '/home'])
+  })
+
+  test('a photo in another profile has another address', async () => {
+    assert.notEqual((await photoOf(saved)).thumbnail, (await photoOf({ ...saved, developedAs: 'canon' })).thumbnail)
+  })
+
+  test('there is no library if another Sharply has it', async () => {
+    const opened = await run(async (saved) => {
+      const { openLibrary } = (window as any).bench
+      Object.assign(window, { reply: null })
+      const none = await openLibrary()
+      Object.assign(window, { reply: { photos: [saved], damaged: false } })
+      return [none === undefined, (await openLibrary()).photos[0].title]
+    }, saved)
+    assert.deepEqual(opened, [true, 'DSC 1.final'])
+  })
+
+  test('going back to a photo does not read it again', async () => {
     const result = await run(async () => {
-      const { developPreview, photo, calls } = (window as any).bench
-      const { picture, ...details } = await developPreview(photo('RAW', 'a').file, 'a', 'nikon')
-      return { type: picture.type, bytes: [...new Uint8Array(await picture.arrayBuffer())], details, calls }
-    })
-    assert.deepEqual(result.calls, [['decode_raw', [1, 2, 255], { profile: 'nikon', size: 'preview' }]])
-    assert.deepEqual([result.type, result.bytes], ['image/png', [137, 80, 255]])
-    assert.deepEqual(result.details, { cameraMake: 'Canon', cameraModel: 'EOS R50 – “mine”'.repeat(20), profile: 'nikon', turn: 90 })
-  })
-
-  test('a RAW file is developed once per profile while editing, and at full size to export', async () => {
-    const headers = await run(async () => {
-      const { pictureToEdit, pictureToExport, photo, calls } = (window as any).bench
+      const { pictureToEdit, calls } = (window as any).bench
       calls.length = 0
-      const b = photo('RAW', 'b')
-      for (const profile of ['auto', 'sony', 'auto']) await pictureToEdit(b, profile)
-      await pictureToExport(b, 'sony')
-      return calls.map(([, , headers]: [string, unknown, unknown]) => headers)
+      for (const key of ['a', 'b', 'a']) await pictureToEdit({ key }, 'auto')
+      const picture: Blob = await pictureToEdit({ key: 'a' }, 'canon')
+      return { calls, bytes: [...new Uint8Array(await picture.arrayBuffer())] }
     })
-    assert.deepEqual(headers, [{ profile: 'auto', size: 'preview' }, { profile: 'sony', size: 'preview' }, { profile: 'sony', size: 'full' }])
-  })
-
-  test('any other photo is used as it is', async () => {
-    assert.deepEqual(await run(async () => {
-      const { pictureToEdit, pictureToExport, photo, calls } = (window as any).bench
-      calls.length = 0
-      const c = photo('JPG', 'c')
-      return [await pictureToEdit(c, 'auto') === c.file, await pictureToExport(c, 'auto') === c.file, calls.length]
-    }), [true, true, 0])
-  })
-
-  test('a file that is no longer there gives a reason that helps', async () => {
-    const reasons = await run(async () => {
-      const { pictureToEdit, photo } = (window as any).bench
-      const gone = (kind: string) => {
-        const lost = photo(kind, `lost ${kind}`)
-        lost.file.slice = () => ({ arrayBuffer: async () => { throw new DOMException('The object can not be found here.', 'NotFoundError') } })
-        return pictureToEdit(lost, 'auto').then(() => 'worked', (error: Error) => error.message)
-      }
-      return [await gone('RAW'), await gone('JPG')]
-    })
-    for (const reason of reasons) assert.match(reason, /can't be read any more.*card or drive/)
+    assert.deepEqual(result.calls, [['open_photo', { key: 'a', profile: 'auto' }], ['open_photo', { key: 'b', profile: 'auto' }], ['open_photo', { key: 'a', profile: 'canon' }]])
+    assert.deepEqual(result.bytes, [1, 2, 255])
   })
 })

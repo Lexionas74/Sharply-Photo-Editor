@@ -1,66 +1,60 @@
 import { useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { startBackground } from './background'
 import { exportAll, reasonOf, type Exported } from './exportAll'
+import { exportedSize, watermarkPlace, type ExportOptions } from './exportOptions'
 import type { Edits, Photo } from './library'
-import { pictureToExport } from './photoFiles'
+import { frameOf } from './photoFrame'
+import { makeWatermark } from './watermark'
+
+export type Folder = { name: string; path: string; isThere: boolean }
+export const exportFolder = () => invoke<Folder | null>('export_folder')
+export const chooseExportFolder = () => invoke<Folder | null>('choose_export_folder')
 
 export type ExportStatus =
-  | { step: 'idle' | 'choosing' | 'exportingOne' }
+  | { step: 'idle' }
   | { step: 'exporting'; done: number; total: number; stopping: boolean }
   | { step: 'finished'; result: Exported<Photo>; total: number; folder: string }
   | { step: 'failed'; problem: string }
 
 type Job = { photo: Photo; edits: Edits }
 
-const fileNameOf = ({ title }: Photo) => `${title}-sharply.jpg`
+// Each photo is developed and drawn by several processor cores already, but not
+// all of the work can be shared out.
+const AT_ONCE = navigator.hardwareConcurrency >= 4 ? 2 : 1
 
 export function useExport() {
   const [status, setStatus] = useState<ExportStatus>({ step: 'idle' })
   const isStopped = useRef(false)
 
-  const develop = async (background: ReturnType<typeof startBackground>, { photo, edits }: Job) =>
-    background.ask('exportJpeg', await pictureToExport(photo, edits.profile), edits, photo.width)
-
-  const download = async (job: Job) => {
-    const link = document.createElement('a')
-    link.download = fileNameOf(job.photo)
-    link.href = URL.createObjectURL(await develop(startBackground(), job))
-    link.click()
-    // Saving it starts a moment later, and needs the address until then.
-    window.setTimeout(() => URL.revokeObjectURL(link.href), 60_000)
-  }
-
-  // The layout is the one that `save_export` in src-tauri/src/exports.rs reads.
-  const saveToFolder = async (background: ReturnType<typeof startBackground>, job: Job) => {
-    const jpeg = await develop(background, job)
-    const name = new TextEncoder().encode(fileNameOf(job.photo))
-    const length = new DataView(new ArrayBuffer(4))
-    length.setUint32(0, name.length, true)
-    await invoke('save_export', await new Blob([length, name, jpeg]).arrayBuffer())
-  }
-
-  // One photo goes to the downloads folder. For several, the user picks one.
-  const start = async (photos: Photo[], editsOf: (key: string) => Edits) => {
+  const start = async (photos: Photo[], editsOf: (key: string) => Edits, options: ExportOptions, folder: string) => {
     // The edits as they are now, whatever happens to them during the export.
     const jobs = photos.map((photo) => ({ photo, edits: editsOf(photo.key) }))
     const total = jobs.length
+    isStopped.current = false
+    setStatus({ step: 'exporting', done: 0, total, stopping: false })
     try {
-      if (total === 1) {
-        setStatus({ step: 'exportingOne' })
-        await download(jobs[0])
-        setStatus({ step: 'idle' })
-        return
+      const mark = await makeWatermark(options)
+      // Tauri sends bytes as they are only when they are all there is to send.
+      if (mark) await invoke('set_watermark', await mark.file.arrayBuffer())
+
+      // `Order` in src-tauri/src/exports.rs reads this.
+      const save = ({ photo, edits }: Job) => {
+        const frame = frameOf(edits, photo.fullWidth, photo.fullHeight)
+        return invoke('export_photo', {
+          order: {
+            key: photo.key,
+            profile: edits.profile,
+            name: `${photo.title}-sharply.jpg`,
+            look: { adjustments: edits.adjustments, frame, editedWidth: photo.width },
+            edge: options.isSmaller ? options.edge : null,
+            quality: options.quality,
+            watermark: mark ? watermarkPlace(exportedSize(frame, options), mark, options) : null,
+            details: { camera: options.camera, location: options.camera && options.location, copyright: options.copyright.trim() },
+          },
+        })
       }
-      setStatus({ step: 'choosing' })
-      const folder = await invoke<string | null>('choose_export_folder')
-      if (folder === null) {
-        setStatus({ step: 'idle' })
-        return
-      }
-      isStopped.current = false
-      const background = startBackground()
-      const { failed, ...result } = await exportAll(jobs, (job) => saveToFolder(background, job), {
+      const { failed, ...result } = await exportAll(jobs, save, {
+        atOnce: AT_ONCE,
         onProgress: (done) => setStatus({ step: 'exporting', done, total, stopping: isStopped.current }),
         isStopped: () => isStopped.current,
       })
@@ -72,7 +66,7 @@ export function useExport() {
 
   return {
     status,
-    isBusy: ['choosing', 'exportingOne', 'exporting'].includes(status.step),
+    isBusy: status.step === 'exporting',
     start,
     stop: () => {
       isStopped.current = true

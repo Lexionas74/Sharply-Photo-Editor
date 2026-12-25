@@ -61,17 +61,6 @@ const look = { adjustments: initialAdjustments, rotation: 0, crop: 'original' }
 for (const isOldEngine of [false, true]) describeInBrowser(isOldEngine ? 'the same work on an old browser engine' : 'work in the background', setUp, (run) => {
   if (isOldEngine) before(() => run(takeAwayOffscreenCanvas))
 
-  test('a thumbnail is a small JPEG, and comes with the size of the photo', async () => {
-    const result = await run(async () => {
-      const { background, drawing, read } = (window as any).bench
-      const photo = await drawing(1600, 1000).canvas.convertToBlob()
-      const { thumbnail, width, height } = await background.ask('thumbnail', photo)
-      const small = await read(thumbnail)
-      return { type: thumbnail.type, width, height, small: [small.width, small.height] }
-    })
-    assert.deepEqual(result, { type: 'image/jpeg', width: 1600, height: 1000, small: [640, 400] })
-  })
-
   test('opening a photo shrinks it to the size to edit at, but never enlarges it', async () => {
     const [large, small] = await run(async () => {
       const { background, drawing, difference } = (window as any).bench
@@ -106,12 +95,12 @@ for (const isOldEngine of [false, true]) describeInBrowser(isOldEngine ? 'the sa
     for (const [darkest, lightest] of ranges) assert.ok(darkest > 100 && lightest < 155, `from ${darkest} to ${lightest}`)
   })
 
-  test('a photo is exported at full size, with its edits, crop and rotation', async () => {
+  test('a preview has the edits, crop and rotation of the photo', async () => {
     const result = await run(async (look) => {
       const { background, drawing, read, difference, processImage, OffscreenCanvas } = (window as any).bench
       const { canvas } = drawing(1200, 800)
       const adjustments = { ...look.adjustments, exposure: 20, clarity: 30, vignette: 50 }
-      const exported = await background.ask('exportJpeg', await canvas.convertToBlob(), { adjustments, rotation: 90, crop: 'square' }, 1200)
+      const preview = await background.ask('preview', await canvas.convertToBlob(), { adjustments, rotation: 90, crop: 'square' })
 
       // The same by hand: a quarter turn clockwise puts the left edge at the top.
       const turned = new OffscreenCanvas(800, 800).getContext('2d')!
@@ -119,28 +108,11 @@ for (const isOldEngine of [false, true]) describeInBrowser(isOldEngine ? 'the sa
       turned.drawImage(canvas, 0, 0)
       const expected = turned.getImageData(0, 0, 800, 800)
       processImage(expected, adjustments)
-      const actual = await read(exported)
-      return { type: exported.type, size: [actual.width, actual.height], difference: difference(actual, expected) }
+      const actual = await read(preview)
+      return { size: [actual.width, actual.height], difference: difference(actual, expected) }
     }, look)
-    assert.equal(result.type, 'image/jpeg')
     assert.deepEqual(result.size, [800, 800])
-    assert.ok(result.difference < 1.5, `off by ${result.difference} on average`)
-  })
-
-  test('fine detail in an export matches what was edited at a smaller size', async () => {
-    const [same, other] = await run(async (look) => {
-      const { background, drawing, read, difference, processImage } = (window as any).bench
-      const { canvas, image } = drawing(1200, 800)
-      const adjustments = { ...look.adjustments, texture: 100 }
-      // Edited on a copy 600 pixels wide, so half as large.
-      const actual = await read(await background.ask('exportJpeg', await canvas.convertToBlob(), { ...look, adjustments }, 600))
-      return [2, 1].map((detailScale) => {
-        const expected = { data: new Uint8ClampedArray(image.data), width: 1200, height: 800 }
-        processImage(expected, adjustments, detailScale)
-        return difference(actual, expected)
-      })
-    }, look)
-    assert.ok(same < other, `off by ${same}, and by ${other} at the wrong scale`)
+    assert.ok(result.difference < .5, `off by ${result.difference} on average`)
   })
 
   test('without a graphics chip, every level is a little softer than the one before', async () => {
@@ -160,8 +132,8 @@ for (const isOldEngine of [false, true]) describeInBrowser(isOldEngine ? 'the sa
   test('a file that is not a photo fails by itself, not the work after it', async () => {
     const result = await run(async () => {
       const { background, drawing } = (window as any).bench
-      const failing = background.ask('thumbnail', new Blob(['not a photo'])).then(() => 'worked', (error: unknown) => error instanceof Error && error.message)
-      const next = background.ask('thumbnail', await drawing(20, 10).canvas.convertToBlob())
+      const failing = background.ask('open', new Blob(['not a photo']), 640).then(() => 'worked', (error: unknown) => error instanceof Error && error.message)
+      const next = background.ask('open', await drawing(20, 10).canvas.convertToBlob(), 640)
       return { failing: await failing, next: (await next).width }
     })
     assert.match(String(result.failing), /decode/)
@@ -173,7 +145,7 @@ for (const isOldEngine of [false, true]) describeInBrowser(isOldEngine ? 'the sa
       const { background, drawing } = (window as any).bench
       const [large, small] = await Promise.all([drawing(4000, 3000), drawing(20, 10)].map(({ canvas }) => canvas.convertToBlob()))
       const order: number[] = []
-      await Promise.all([large, small].map(async (photo) => order.push((await background.ask('thumbnail', photo)).width)))
+      await Promise.all([large, small].map(async (photo) => order.push((await background.ask('open', photo, 640)).width)))
       return order
     })
     assert.deepEqual(order, [4000, 20])
@@ -198,7 +170,7 @@ describeInBrowser('the background task', setUp, (run) => {
         }
       }
       const background = startBackground(50)
-      const work = async () => events.push(`width ${(await background.ask('thumbnail', photo)).width}`)
+      const work = async () => events.push(`width ${(await background.ask('open', photo, 640)).width}`)
       await work()
       await pause(20)
       await Promise.all([work(), work()])
@@ -207,7 +179,7 @@ describeInBrowser('the background task', setUp, (run) => {
 
       // Without a limit, it keeps what it has.
       const lasting = startBackground(Infinity)
-      await lasting.ask('thumbnail', photo)
+      await lasting.ask('open', photo, 640)
       await pause(150)
       window.Worker = RealWorker
       return events
@@ -220,7 +192,7 @@ describeInBrowser('the background task', setUp, (run) => {
       const { startBackground, drawing } = (window as any).bench
       const photo = await drawing(20, 10).canvas.convertToBlob()
       const background = startBackground()
-      const work = () => background.ask('thumbnail', photo).then(({ width }: { width: number }) => width, (error: Error) => error.message)
+      const work = () => background.ask('open', photo, 640).then(({ width }: { width: number }) => width, (error: Error) => error.message)
       const RealWorker = window.Worker
       window.Worker = class extends RealWorker {
         constructor() { super('/missing', { type: 'module' }) }

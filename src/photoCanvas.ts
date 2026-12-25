@@ -10,10 +10,3 @@ export function createCanvas(width: number, height: number) {
   if (!context) throw new Error('Could not draw the photo')
   return { canvas, context }
 }
-
-export function toJpeg(canvas: Canvas, quality: number): Promise<Blob> {
-  if ('convertToBlob' in canvas) return canvas.convertToBlob({ type: 'image/jpeg', quality })
-  return new Promise((resolve, reject) => {
-    canvas.toBlob((jpeg) => jpeg ? resolve(jpeg) : reject(new Error('Could not save the photo')), 'image/jpeg', quality)
-  })
-}
